@@ -355,3 +355,84 @@ def test_ttm_preserves_promoted_full_fiscal_year_window() -> None:
     assert result.period_start == date(2025, 7, 1)
     assert result.period_end == date(2026, 6, 30)
     assert result.inputs == (fact.id,)
+
+
+@pytest.mark.parametrize(
+    ("available", "missing"),
+    (
+        ((), "total_debt"),
+        (("0000320193-25-000073",), "total_debt"),
+        (("0000320193-26-000020",), "total_debt_opening"),
+        (("0000320193-25-000073", "0000320193-26-000020"), None),
+    ),
+)
+def test_local_aapl_precision_requires_both_eligible_ends(
+    aapl_sec_corpus_root, tmp_path, available, missing
+):
+    import json
+    import shutil
+    from datetime import date
+
+    root = tmp_path / "offline"
+    relative = Path("data/cache/sec_corpus_live/AAPL")
+    shutil.copytree(aapl_sec_corpus_root / relative, root / relative)
+    manifest_path = root / relative / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    targets = {"0000320193-25-000073", "0000320193-26-000020"}
+    manifest["artifacts"] = [
+        row for row in manifest["artifacts"] if row["accession"] not in targets - set(available)
+    ]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    identity = CompanyIdentity("AAPL", None, None, None, None, None, "0000320193", None)
+    corpus = LocalSecCorpus(root)
+    if missing is not None:
+        with pytest.raises(accounting.AccountingEvidenceGap) as error:
+            accounting.promote_local_sec_accounting_evidence(corpus, identity)
+        assert error.value.metric_id == missing
+        assert error.value.target_end == (
+            date(2025, 6, 28) if missing.endswith("opening") else date(2026, 6, 27)
+        )
+        assert error.value.required_accession == (
+            "0000320193-25-000073" if missing.endswith("opening") else "0000320193-26-000020"
+        )
+    else:
+        facts, spec = accounting.promote_local_sec_accounting_evidence(corpus, identity)
+        snapshot = accounting.normalize_accounting_snapshot(facts, spec=spec, tax_rate=None)
+        assert snapshot.debt == 84_344_000_000
+        assert {"f-198", "f-202"} <= set(facts["total_debt"].source_fact_ids)
+        assert {"f-199", "f-203"} <= set(facts["total_debt_opening"].source_fact_ids)
+
+
+@pytest.mark.parametrize("tampering", ("checksum", "context"))
+def test_local_aapl_precision_rejects_unverifiable_original(
+    aapl_sec_corpus_root, tmp_path, tampering
+):
+    import hashlib
+    import json
+    import shutil
+
+    from qhapaq_finance.local_sec_corpus import LocalSecCorpusError
+
+    relative = Path("data/cache/sec_corpus_live/AAPL")
+    issuer = tmp_path / relative
+    shutil.copytree(aapl_sec_corpus_root / relative, issuer)
+    manifest_path = issuer / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    record = next(
+        row for row in manifest["artifacts"] if row["accession"] == "0000320193-25-000073"
+    )
+    path = issuer / record["path"]
+    if tampering == "checksum":
+        path.write_bytes(b"corrupt")
+    else:
+        other = issuer / "filings/0000320193-26-000020/filing-artifact/aapl-20260627.htm"
+        content = other.read_bytes()
+        path.write_bytes(content)
+        record["sha256"] = hashlib.sha256(content).hexdigest()
+        record["byte_size"] = len(content)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    identity = CompanyIdentity("AAPL", None, None, None, None, None, "0000320193", None)
+    with pytest.raises(
+        LocalSecCorpusError, match="checksum mismatch|precision artifact verification"
+    ):
+        accounting.promote_local_sec_accounting_evidence(LocalSecCorpus(tmp_path), identity)

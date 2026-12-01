@@ -15,6 +15,7 @@ from .financial_canonicalization import CanonicalizationEngine, IssuerProfile
 
 if TYPE_CHECKING:
     from .analysis import CompanyIdentity
+    from .financial_canonicalization import RawFact
 
 
 _ACCESSION = re.compile(r"^\d{10}-\d{2}-\d{6}$")
@@ -44,6 +45,7 @@ class LocalSecEvidence:
     submissions: Mapping[str, object]
     selected_filing: Mapping[str, object]
     companyfacts_identity: str
+    filing_records: tuple[dict[str, object], ...] = ()
 
     def staged(self) -> dict[str, object]:
         return {
@@ -76,6 +78,8 @@ class LocalSecCorpus:
         self._validate_submissions(submissions, identity.cik)
         selected = self._selected_filing(manifest, submissions)
         self._validate_filing_artifacts(issuer_root, manifest, selected, ticker, identity.cik)
+        records = manifest.get("artifacts")
+        assert isinstance(records, list)
         assert isinstance(companyfacts_record, Mapping)
         companyfacts_path = companyfacts_record.get("path")
         assert isinstance(companyfacts_path, str)
@@ -84,7 +88,54 @@ class LocalSecCorpus:
             submissions,
             selected,
             hashlib.sha256((issuer_root / companyfacts_path).read_bytes()).hexdigest(),
+            tuple(records),
         )
+
+    def debt_precision_facts(
+        self,
+        identity: CompanyIdentity,
+        evidence: LocalSecEvidence,
+        observations: tuple[RawFact, ...],
+        accession: str,
+        target_end: date,
+        *,
+        cutoff: date | None = None,
+    ) -> tuple[RawFact, ...]:
+        from .sec_evidence_provider import StructuredSecProvider
+        from .sec_filing_plan import filing_fact_identities, precision_filing
+        from .sec_filing_xbrl import (
+            debt_precision_observations,
+            parse_filing_native_evidence,
+            verify_filing_artifacts,
+        )
+
+        ticker = identity.ticker.strip().upper()
+        assert identity.cik is not None
+        records = [row for row in evidence.filing_records if row.get("accession") == accession]
+        if not records:
+            return ()
+        filing = precision_filing(
+            StructuredSecProvider.parse_filings(dict(evidence.submissions), identity.cik),
+            accession,
+            target_end,
+            cutoff=cutoff,
+        )
+        if filing is None:
+            return ()
+        if any(row.get("cik") != identity.cik or row.get("ticker") != ticker for row in records):
+            raise LocalSecCorpusError("local SEC precision artifact identity mismatch")
+        try:
+            verified = verify_filing_artifacts(
+                identity.cik,
+                filing,
+                records,
+                self.root / "data/cache/sec_corpus_live" / ticker,
+                filing_fact_identities(observations).get(accession),
+            )
+            native = parse_filing_native_evidence((verified,))
+        except (ValueError, OSError) as exc:
+            raise LocalSecCorpusError("local SEC precision artifact verification failed") from exc
+        return debt_precision_observations(observations, native, accession, target_end)
 
     def canonicalize(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date
+from decimal import Decimal, DecimalException
 from enum import Enum
 from pathlib import Path
 from typing import cast
@@ -16,7 +17,7 @@ from .evidence import (
     PeriodKind,
     reconstruct_ttm,
 )
-from .financial_canonicalization import RawFact
+from .financial_canonicalization import UNRESOLVED_CURRENT_BORROWINGS, RawFact
 from .financial_primitives import FinancialPrimitiveError, calculate_net_working_capital
 
 
@@ -38,9 +39,12 @@ class FinancialPromotionError(ValueError):
         self,
         message: str,
         kind: FinancialPromotionFailureKind = FinancialPromotionFailureKind.CANONICAL_INVARIANT,
+        *,
+        required_accession: str | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.required_accession = required_accession
 
 
 class PromotionStrategy(str, Enum):
@@ -77,6 +81,7 @@ ACCOUNTING_EVIDENCE_EXTERNAL_FIELDS = frozenset(
         "invested_capital_opening_components",
         "invested_capital_closing_components",
         "legacy_invested_capital_adapter",
+        "working_capital_certification",
     }
 )
 
@@ -125,6 +130,57 @@ def _bind_instant_target_end(
         return replace(policy, dependencies=dependencies)
 
     return policy
+
+
+_BOOK_DEBT_EVIDENCE = (
+    "DebtInstrumentCarryingAmount",
+    "DebtInstrumentUnamortizedDiscountPremiumAndDebtIssuanceCostsNet",
+    "CommercialPaper",
+)
+_BOOK_DEBT_COMPONENTS = ("LongTermDebtCurrent", "LongTermDebtNoncurrent")
+
+
+def _book_debt_policy(metric_id: str, endpoint: date | None) -> MetricPromotionPolicy:
+    components = _BOOK_DEBT_COMPONENTS
+    coverage = ("long-term-current", "long-term-noncurrent")
+    historical = MetricPromotionPolicy(
+        metric_id,
+        (),
+        "USD",
+        PromotionStrategy.ALTERNATIVE,
+        alternatives=tuple(
+            MetricPromotionPolicy(
+                metric_id,
+                concepts,
+                "USD",
+                PromotionStrategy.COMPOSITE_INSTANT,
+                component_coverages=coverages,
+                target_end=endpoint,
+            )
+            for concepts, coverages in (
+                ((*components, "CommercialPaper"), (*coverage, "commercial-paper")),
+                (components, coverage),
+            )
+        ),
+    )
+    carrying = MetricPromotionPolicy(
+        metric_id,
+        ("LongTermDebt",),
+        "USD",
+        PromotionStrategy.DIRECT_INSTANT,
+        derivation="verified_book_debt",
+        target_end=endpoint,
+    )
+    return MetricPromotionPolicy(
+        metric_id,
+        (),
+        "USD",
+        PromotionStrategy.ALTERNATIVE,
+        alternatives=(historical, carrying),
+        derivation="book_debt",
+        target_end=endpoint,
+        require_alternative_agreement=True,
+    )
 
 
 def accounting_evidence_policies(
@@ -453,35 +509,7 @@ def accounting_evidence_policies(
             ),
             target_end=opening_end,
         ),
-        MetricPromotionPolicy(
-            "total_debt_opening",
-            (),
-            "USD",
-            PromotionStrategy.ALTERNATIVE,
-            alternatives=(
-                MetricPromotionPolicy(
-                    "total_debt_opening",
-                    ("LongTermDebtCurrent", "LongTermDebtNoncurrent", "CommercialPaper"),
-                    "USD",
-                    PromotionStrategy.COMPOSITE_INSTANT,
-                    component_coverages=(
-                        "long-term-current",
-                        "long-term-noncurrent",
-                        "commercial-paper",
-                    ),
-                    target_end=opening_end,
-                ),
-                MetricPromotionPolicy(
-                    "total_debt_opening",
-                    ("LongTermDebtCurrent", "LongTermDebtNoncurrent"),
-                    "USD",
-                    PromotionStrategy.COMPOSITE_INSTANT,
-                    component_coverages=("long-term-current", "long-term-noncurrent"),
-                    target_end=opening_end,
-                ),
-            ),
-            target_end=opening_end,
-        ),
+        _book_debt_policy("total_debt_opening", opening_end),
         MetricPromotionPolicy(
             "net_ppe_opening",
             ("PropertyPlantAndEquipmentNet",),
@@ -574,35 +602,7 @@ def accounting_evidence_policies(
             ),
             target_end=closing_end,
         ),
-        MetricPromotionPolicy(
-            "total_debt",
-            (),
-            "USD",
-            PromotionStrategy.ALTERNATIVE,
-            alternatives=(
-                MetricPromotionPolicy(
-                    "total_debt",
-                    ("LongTermDebtCurrent", "LongTermDebtNoncurrent", "CommercialPaper"),
-                    "USD",
-                    PromotionStrategy.COMPOSITE_INSTANT,
-                    component_coverages=(
-                        "long-term-current",
-                        "long-term-noncurrent",
-                        "commercial-paper",
-                    ),
-                    target_end=closing_end,
-                ),
-                MetricPromotionPolicy(
-                    "total_debt",
-                    ("LongTermDebtCurrent", "LongTermDebtNoncurrent"),
-                    "USD",
-                    PromotionStrategy.COMPOSITE_INSTANT,
-                    component_coverages=("long-term-current", "long-term-noncurrent"),
-                    target_end=closing_end,
-                ),
-            ),
-            target_end=closing_end,
-        ),
+        _book_debt_policy("total_debt", closing_end),
         # Current common shares have their own temporal semantics.
         MetricPromotionPolicy(
             "valuation_shares",
@@ -716,7 +716,10 @@ class MultiPeriodFinancialPromoter:
         if policy.strategy is PromotionStrategy.DIRECT_INSTANT:
             if len(policy.concepts) != 1:
                 raise FinancialPromotionError("unsupported or ambiguous promotion policy")
-            return self._direct_instant(facts, policy)
+            result = self._direct_instant(facts, policy)
+            if policy.derivation == "verified_book_debt":
+                return self._verify_book_debt(facts, policy, result)
+            return result
         if policy.strategy is PromotionStrategy.COMPOSITE_INSTANT:
             return self._composite_instant(facts, policy)
         if policy.strategy is PromotionStrategy.COMPOSITE_DURATION:
@@ -765,6 +768,9 @@ class MultiPeriodFinancialPromoter:
         if not policy.alternatives:
             raise FinancialPromotionError("alternative policy requires authorized representations")
 
+        if policy.derivation == "book_debt" and policy.target_end is not None:
+            facts = self._select_book_debt_context(facts, policy.target_end)
+
         errors: list[FinancialPromotionError] = []
         selected: FinancialFact | DerivedFact | None = None
         for alternative in policy.alternatives:
@@ -785,15 +791,15 @@ class MultiPeriodFinancialPromoter:
                 return result
             if selected is None:
                 selected = result
-            elif self._duration_observations(facts, selected) != self._duration_observations(
-                facts, result
-            ):
+            elif not self._alternatives_agree(facts, policy, selected, result):
                 raise FinancialPromotionError(
-                    "conflicting observations for complete duration alternatives",
+                    "conflicting observations for complete accounting alternatives",
                     FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
                 )
 
         if selected is not None:
+            if policy.derivation == "book_debt":
+                self._require_debt_coverage(facts, selected)
             return selected
 
         blocking_error = next(
@@ -824,6 +830,219 @@ class MultiPeriodFinancialPromoter:
             "no authorized alternative representation can be promoted",
             gap.kind,
         ) from gap
+
+    def _alternatives_agree(
+        self,
+        facts: tuple[RawFact, ...],
+        policy: MetricPromotionPolicy,
+        selected: FinancialFact | DerivedFact,
+        result: FinancialFact | DerivedFact,
+    ) -> bool:
+        if policy.derivation == "book_debt":
+            # The selected filing context already reconciled the shared
+            # long-term perimeter. Both paths can be complete only with
+            # explicit zero commercial paper; the component path stays first.
+            return (selected.period_end, selected.unit) == (result.period_end, result.unit)
+        return self._duration_observations(facts, selected) == self._duration_observations(
+            facts, result
+        )
+
+    def _verify_book_debt(
+        self,
+        facts: tuple[RawFact, ...],
+        policy: MetricPromotionPolicy,
+        result: FinancialFact,
+    ) -> FinancialFact:
+        if policy.target_end is None:
+            raise FinancialPromotionError(
+                "book debt requires an explicit accounting endpoint",
+                FinancialPromotionFailureKind.PERIOD_COVERAGE_GAP,
+            )
+        source = next(
+            fact
+            for fact in facts
+            if fact.fact_id == result.id
+            and fact.accession == result.filing.accession_number
+            and fact.source_identity == result.filing.sha256
+        )
+        context_facts = tuple(
+            fact
+            for fact in facts
+            if self._eligible_debt_fact(fact, result.period_end)
+            and self._context(fact) == self._context(source)
+        )
+        observed = {fact.concept: fact for fact in context_facts}
+
+        def require(concept: str) -> RawFact:
+            if concept not in observed:
+                raise FinancialPromotionError(
+                    f"book debt requires same-filing evidence for {concept}",
+                    FinancialPromotionFailureKind.REQUIRED_COMPONENT_MISSING,
+                )
+            return observed[concept]
+
+        gross, discount_and_costs = (require(concept) for concept in _BOOK_DEBT_EVIDENCE[:2])
+        if gross.value - discount_and_costs.value != result.value:
+            raise FinancialPromotionError(
+                "reported debt does not reconcile to gross debt less discounts and costs",
+                FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+            )
+        paper = require("CommercialPaper")
+        if paper.value != 0:
+            raise FinancialPromotionError(
+                "book debt does not establish coverage of outstanding commercial paper",
+                FinancialPromotionFailureKind.REQUIRED_COMPONENT_MISSING,
+            )
+        proof = (gross, discount_and_costs, paper)
+        return replace(
+            result,
+            method="reported borrowing carrying amount verified by same-filing debt schedule",
+            source_fact_ids=(result.id, *(fact.fact_id for fact in proof)),
+            source_accessions=(source.accession, *(fact.accession for fact in proof)),
+        )
+
+    def _select_book_debt_context(
+        self, facts: tuple[RawFact, ...], endpoint: date
+    ) -> tuple[RawFact, ...]:
+        """Select the latest debt context from cutoff-filtered evidence."""
+        eligible = tuple(fact for fact in facts if self._eligible_debt_fact(fact, endpoint))
+        if not eligible:
+            return ()
+        latest = max(fact.filing_date for fact in eligible)
+        current = tuple(fact for fact in eligible if fact.filing_date == latest)
+        if len({self._context(fact) for fact in current}) != 1:
+            raise FinancialPromotionError(
+                "latest debt evidence has multiple filing contexts on the same date",
+                FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+            )
+
+        # A balance can recur in the native balance sheet, note and Company Facts.
+        observations: dict[str, RawFact] = {}
+        for fact in current:
+            previous = observations.get(fact.concept)
+            if previous is not None and previous.value != fact.value:
+                raise FinancialPromotionError(
+                    f"conflicting debt observations for {fact.concept}",
+                    FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+                )
+            if previous is None or self._debt_source_rank(fact) < self._debt_source_rank(previous):
+                observations[fact.concept] = fact
+
+        # Silence in the latest filing cannot resolve a previously reported borrowing.
+        short_term_concepts = ("CommercialPaper", *UNRESOLVED_CURRENT_BORROWINGS)
+        if any(
+            fact.concept in short_term_concepts
+            and fact.value != 0
+            and fact.concept not in observations
+            for fact in eligible
+        ):
+            raise FinancialPromotionError(
+                "latest debt filing leaves previously reported short-term coverage unresolved",
+                FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+            )
+        self._reconcile_long_term_debt(observations)
+        return tuple(observations.values())
+
+    @staticmethod
+    def _reconcile_long_term_debt(observations: dict[str, RawFact]) -> None:
+        aggregate = observations.get("LongTermDebt")
+        components = tuple(
+            observations[concept] for concept in _BOOK_DEBT_COMPONENTS if concept in observations
+        )
+        if aggregate is None or not components:
+            return
+
+        # These standard concepts represent the same carrying basis in the
+        # selected context. Commercial paper is evaluated outside this identity.
+        def amount(fact: RawFact) -> Decimal:
+            return fact.xbrl_value if fact.xbrl_value is not None else Decimal(str(fact.value))
+
+        total = amount(aggregate)
+        subtotal = sum((amount(item) for item in components), Decimal(0))
+        complete = len(components) == len(_BOOK_DEBT_COMPONENTS)
+        if subtotal == total or (not complete and subtotal < total):
+            return
+        if any(fact.xbrl_decimals is None for fact in (aggregate, *components)):
+            raise FinancialPromotionError(
+                "long-term aggregate and portions differ without documented source precision",
+                FinancialPromotionFailureKind.REQUIRED_COMPONENT_MISSING,
+                required_accession=aggregate.accession,
+            )
+
+        def radius(fact: RawFact) -> Decimal:
+            precision = fact.xbrl_decimals
+            return Decimal((0, (5,), -precision - 1)) if isinstance(precision, int) else Decimal(0)
+
+        try:
+            uncertainty = radius(aggregate) + sum((radius(item) for item in components), Decimal(0))
+            difference = subtotal - total
+            compatible = (abs(difference) if complete else difference) <= uncertainty
+        except (DecimalException, OverflowError, ValueError) as exc:
+            raise FinancialPromotionError(
+                "invalid precision for long-term debt comparison"
+            ) from exc
+        if not compatible:
+            raise FinancialPromotionError(
+                "reported long-term debt does not reconcile to its current and noncurrent portions",
+                FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+            )
+
+    @staticmethod
+    def _debt_source_rank(fact: RawFact) -> tuple[int, int, str, str]:
+        precision = fact.xbrl_decimals
+        if precision == "INF":
+            rank = (0, 0)
+        elif isinstance(precision, int):
+            rank = (1, -precision)
+        else:
+            rank = (2, 0)
+        return (*rank, fact.source_identity, fact.fact_id)
+
+    @staticmethod
+    def _eligible_debt_fact(fact: RawFact, endpoint: date) -> bool:
+        return (
+            fact.taxonomy == "us-gaap"
+            and fact.concept
+            in (
+                *_BOOK_DEBT_COMPONENTS,
+                *_BOOK_DEBT_EVIDENCE,
+                "LongTermDebt",
+                *UNRESOLVED_CURRENT_BORROWINGS,
+            )
+            and fact.unit == "USD"
+            and fact.end == endpoint
+            and fact.end <= fact.filing_date
+            and fact.start is None
+            and fact.consolidated
+            and not fact.dimensions
+            and fact.filing_form in {"10-K", "10-Q"}
+        )
+
+    def _require_debt_coverage(
+        self, facts: tuple[RawFact, ...], result: FinancialFact | DerivedFact
+    ) -> None:
+        assert isinstance(result, FinancialFact)
+        paper = {
+            fact.value
+            for fact in facts
+            if fact.concept == "CommercialPaper"
+            and self._eligible_debt_fact(fact, result.period_end)
+            and fact.accession == result.filing.accession_number
+            and fact.fact_id in result.source_fact_ids
+        }
+        if any(
+            self._eligible_debt_fact(fact, result.period_end)
+            and fact.value != 0
+            and (
+                fact.concept in UNRESOLVED_CURRENT_BORROWINGS
+                or (fact.concept == "CommercialPaper" and fact.value not in paper)
+            )
+            for fact in facts
+        ):
+            raise FinancialPromotionError(
+                "debt representation does not establish non-overlapping short-term coverage",
+                FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+            )
 
     def _duration_observations(
         self, facts: tuple[RawFact, ...], result: FinancialFact | DerivedFact

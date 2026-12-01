@@ -1,0 +1,76 @@
+[
+  {
+    "accession": "0000320193-25-000073",
+    "filing_date": "2025-08-01",
+    "end": "2025-06-28",
+    "form": "10-Q",
+    "fiscal_period": "Q3",
+    "unit": "USD",
+    "source_url": "https://www.sec.gov/Archives/edgar/data/320193/000032019325000073/aapl-20250628.htm",
+    "sha256": "ec86034c4029ea892d587f95cf5c9c2e3a08228929fbabf269dec3c1cb26d768",
+    "observations": [
+      {
+        "concept": "CommercialPaper",
+        "fact_id": "f-197",
+        "value": 9923000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebtCurrent",
+        "fact_id": "f-199",
+        "value": 9345000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebtNoncurrent",
+        "fact_id": "f-203",
+        "value": 82430000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebt",
+        "fact_id": "f-672",
+        "value": 91800000000,
+        "decimals": -8
+      }
+    ],
+    "archived_response_sha256": "a982c66fba487044249da6ea672fd998f617b03a4c2010898ec54b9e5f6f57d0",
+    "transformation": "Removed one external script element; see aapl-opening-provenance.md."
+  },
+  {
+    "accession": "0000320193-26-000020",
+    "filing_date": "2026-07-31",
+    "end": "2026-06-27",
+    "form": "10-Q",
+    "fiscal_period": "Q3",
+    "unit": "USD",
+    "source_url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000020/aapl-20260627.htm",
+    "sha256": "4ad5bea67cedfa7542d623900355cc8d143ef95c1acc135a597f2eedabdb9177",
+    "observations": [
+      {
+        "concept": "CommercialPaper",
+        "fact_id": "f-196",
+        "value": 1997000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebtCurrent",
+        "fact_id": "f-198",
+        "value": 11007000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebtNoncurrent",
+        "fact_id": "f-202",
+        "value": 71340000000,
+        "decimals": -6
+      },
+      {
+        "concept": "LongTermDebt",
+        "fact_id": "f-680",
+        "value": 82300000000,
+        "decimals": -8
+      }
+    ]
+  }
+]

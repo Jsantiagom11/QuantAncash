@@ -23,6 +23,7 @@ from qhapaq_finance.sec_canonical_gate import (
     SecCanonicalGateState,
     evaluate_sec_canonical_gate,
 )
+from tests.aapl_debt_precision import aapl_debt_observations
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,7 +31,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def _aapl_facts():
     path = ROOT / "tests/fixtures/sec_corpus/AAPL/companyfacts.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
-    return extract_company_facts(payload, source_identity="fixture-companyfacts")
+    return (
+        extract_company_facts(payload, source_identity="fixture-companyfacts")
+        + aapl_debt_observations()
+    )
 
 
 def test_gate_returns_ready_snapshot_from_complete_canonical_sec_evidence() -> None:

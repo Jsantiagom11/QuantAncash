@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, localcontext
+from datetime import date
+from decimal import Decimal
 from enum import Enum
 
 from .accounting import (
@@ -17,7 +18,7 @@ from .accounting import (
     normalize_accounting_snapshot,
     promote_sec_accounting_evidence,
 )
-from .financial_canonicalization import RawFact, SemanticEvidence, XbrlDecimals
+from .financial_canonicalization import RawFact, SemanticEvidence, compatible_reported_amount
 from .financial_promotion import MetricPromotionPolicy, accounting_evidence_policies
 
 
@@ -44,10 +45,19 @@ SecCanonicalGapReason = SecCanonicalReason
 
 
 @dataclass(frozen=True)
+class SecCanonicalDiagnostic:
+    metric_id: str
+    target_end: date | None
+    detail: str | None
+    required_accession: str | None = None
+
+
+@dataclass(frozen=True)
 class SecCanonicalGateResult:
     state: SecCanonicalGateState
     reason: SecCanonicalReason | None
     snapshot: AccountingSnapshot | None
+    diagnostic: SecCanonicalDiagnostic | None = None
 
 
 def evaluate_sec_canonical_gate(
@@ -57,7 +67,7 @@ def evaluate_sec_canonical_gate(
 ) -> SecCanonicalGateResult:
     """Evaluate SEC accounting evidence without valuation, market data, or HTTP."""
 
-    reconciled_facts = _reconcile_source_observations(
+    reconciled_facts = reconcile_source_observations(
         raw_facts,
         semantic_extensions=semantic_extensions,
     )
@@ -86,7 +96,14 @@ def evaluate_sec_canonical_gate(
             ),
             AccountingEvidenceGapKind.PERIOD_COVERAGE_GAP: SecCanonicalReason.PERIOD_COVERAGE_GAP,
         }[exc.kind]
-        return SecCanonicalGateResult(SecCanonicalGateState.GAP, reason, None)
+        return SecCanonicalGateResult(
+            SecCanonicalGateState.GAP,
+            reason,
+            None,
+            SecCanonicalDiagnostic(
+                exc.metric_id, exc.target_end, exc.detail, exc.required_accession
+            ),
+        )
     except AccountingEvidenceFailure as exc:
         reason = {
             AccountingEvidenceFailureKind.AMBIGUOUS_CONTEXT: SecCanonicalReason.AMBIGUOUS_CONTEXT,
@@ -94,7 +111,12 @@ def evaluate_sec_canonical_gate(
                 SecCanonicalReason.CANONICAL_INVARIANT
             ),
         }[exc.kind]
-        return SecCanonicalGateResult(SecCanonicalGateState.BLOCKED, reason, None)
+        return SecCanonicalGateResult(
+            SecCanonicalGateState.BLOCKED,
+            reason,
+            None,
+            SecCanonicalDiagnostic(exc.metric_id, exc.target_end, exc.detail),
+        )
     except (AccountingError, TypeError, ValueError):
         return SecCanonicalGateResult(
             SecCanonicalGateState.BLOCKED,
@@ -123,7 +145,7 @@ def _accounting_policy_surface() -> tuple[
     return frozenset(concepts), frozenset(metrics)
 
 
-def _reconcile_source_observations(
+def reconcile_source_observations(
     raw_facts: tuple[RawFact, ...],
     *,
     semantic_extensions: Mapping[tuple[str, str], SemanticEvidence] | None = None,
@@ -173,7 +195,7 @@ def _reconcile_source_observations(
         )
         if len({value for value, _ in observations}) == 1:
             continue
-        best = _compatible_reported_amount(observations)
+        best = compatible_reported_amount(observations)
         if best is None:
             return None
         discarded.update(
@@ -182,47 +204,3 @@ def _reconcile_source_observations(
     if not discarded:
         return raw_facts
     return tuple(fact for index, fact in enumerate(raw_facts) if index not in discarded)
-
-
-def _compatible_reported_amount(
-    observations: tuple[tuple[Decimal, XbrlDecimals | None], ...],
-) -> Decimal | None:
-    """Keep the most precise reported value when all observations support that point."""
-    declared: dict[XbrlDecimals, Decimal] = {}
-    for value, decimals in observations:
-        if decimals is None:
-            continue
-        if declared.setdefault(decimals, value) != value:
-            return None
-        if isinstance(decimals, int):
-            digits = value.as_tuple()
-            excess_offset = int(digits.exponent) + decimals
-            if excess_offset < 0 and any(digits.digits[excess_offset:]):
-                return None
-    if not declared:
-        return None
-
-    finest = max(
-        declared,
-        key=lambda decimals: (decimals == "INF", int(decimals) if decimals != "INF" else 0),
-    )
-    best = declared[finest]
-    for value, decimals in observations:
-        if value == best:
-            continue
-        if not isinstance(decimals, int) or not _rounding_interval_contains(value, decimals, best):
-            return None
-    return best
-
-
-def _rounding_interval_contains(value: Decimal, decimals: int, candidate: Decimal) -> bool:
-    try:
-        radius = Decimal((0, (5,), -decimals - 1))
-        minimum_exponent = min(int(value.as_tuple().exponent), int(candidate.as_tuple().exponent))
-        with localcontext() as context:
-            context.prec = max(
-                context.prec, max(value.adjusted(), candidate.adjusted()) - minimum_exponent + 2
-            )
-            return abs(value - candidate) <= radius
-    except (DecimalException, OverflowError, ValueError):
-        return False

@@ -39,6 +39,11 @@ from qhapaq_finance.sec_evidence_provider import (
     SecSubmissionsBundle,
 )
 from qhapaq_finance.sec_filing_xbrl import FilingNativeEvidence
+from tests.aapl_debt_precision import (
+    aapl_debt_observations,
+    aapl_opening_fixture,
+    install_aapl_opening_fixture,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -172,7 +177,13 @@ def test_qcom_and_nvda_run_through_generic_completed_orchestration() -> None:
 def test_registered_aapl_runs_end_to_end_from_canonical_evidence(
     aapl_analysis_root: Path,
 ) -> None:
-    result = AnalysisOrchestrator(aapl_analysis_root).analyze("AAPL")
+    def unexpected_acquisition() -> object:
+        raise AssertionError("local AAPL precision replay must remain offline")
+
+    result = AnalysisOrchestrator(
+        aapl_analysis_root,
+        sec_client_factory=unexpected_acquisition,  # type: ignore[arg-type]
+    ).analyze("AAPL")
 
     assert result.status is AnalysisStatus.COMPLETED
     assert result.canonical_result is not None
@@ -206,6 +217,7 @@ def test_generic_accounting_snapshot_consumes_temporary_canonical_market_evidenc
         ROOT / "tests/fixtures/sec_corpus/AAPL",
         tmp_path / "data/cache/sec_corpus_live/AAPL",
     )
+    install_aapl_opening_fixture(tmp_path / "data/cache/sec_corpus_live/AAPL")
     profile = cache_yfinance_snapshot(
         root=tmp_path,
         ticker="AAPL",
@@ -274,9 +286,27 @@ class _Task6SecClient:
 
     def get(self, url: str) -> SecResponse:
         self.urls.append(url)
+        fixture = ROOT / "tests/fixtures/sec_corpus/AAPL"
+        if "/Archives/" in url:
+            name = url.rsplit("/", 1)[-1]
+            opening = "/000032019325000073/" in url
+            if not opening:
+                assert "/000032019326000020/" in url, url
+            document = "aapl-20250628.htm" if opening else "aapl-20260627.htm"
+            if name == "index.json":
+                payload = json.dumps({"directory": {"item": [{"name": document}]}})
+                return SecResponse(200, {"Content-Type": "application/json"}, payload.encode())
+            assert name == document
+            content = (
+                aapl_opening_fixture()
+                if opening
+                else (
+                    fixture / "filings/0000320193-26-000020/filing-artifact" / document
+                ).read_bytes()
+            )
+            return SecResponse(200, {"Content-Type": "text/html"}, content)
         name = "submissions.json" if "/submissions/" in url else "companyfacts.json"
-        content = (ROOT / "tests/fixtures/sec_corpus/AAPL" / name).read_bytes()
-        return SecResponse(200, {"Content-Type": "application/json"}, content)
+        return SecResponse(200, {"Content-Type": "application/json"}, (fixture / name).read_bytes())
 
 
 def _task6_analysis_root(tmp_path: Path) -> Path:
@@ -326,7 +356,7 @@ def test_task6_local_sec_ready_uses_zero_acquisition() -> None:
     assert result.plan.acquisition.state is AnalysisStageState.NOT_REQUESTED
 
 
-def test_task6_fast_ready_fetches_aggregates_once_and_stops_before_filings(
+def test_task6_precision_gap_recovers_exact_filings_in_one_phase(
     tmp_path: Path,
 ) -> None:
     client = _Task6SecClient()
@@ -344,11 +374,18 @@ def test_task6_fast_ready_fetches_aggregates_once_and_stops_before_filings(
     assert client.urls == [
         "https://data.sec.gov/submissions/CIK0000320193.json",
         "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019326000020/index.json",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019326000020/aapl-20260627.htm",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019325000073/index.json",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019325000073/aapl-20250628.htm",
     ]
     assert [event.kind for event in events] == [
         AnalysisProgressKind.RESOLUTION_STARTED,
         AnalysisProgressKind.FAST_PATH_ACQUISITION_STARTED,
         AnalysisProgressKind.FAST_PATH_ACQUISITION_COMPLETED,
+        AnalysisProgressKind.CANONICAL_GATE_GAP,
+        AnalysisProgressKind.FILING_FALLBACK_STARTED,
+        AnalysisProgressKind.FILING_FALLBACK_COMPLETED,
         AnalysisProgressKind.CANONICAL_GATE_READY,
         AnalysisProgressKind.CANONICALIZATION_COMPLETED,
     ]
@@ -365,7 +402,7 @@ def test_task6_gap_executes_one_verified_fallback_then_continues_downstream(
     from qhapaq_finance.financial_canonicalization import extract_company_facts
 
     ready = evaluate_sec_canonical_gate(
-        extract_company_facts(fixture_facts, source_identity="fixture")
+        extract_company_facts(fixture_facts, source_identity="fixture") + aapl_debt_observations()
     )
     assert ready.snapshot is not None
     gates = iter(
@@ -903,3 +940,49 @@ def test_task7_cli_non_tty_suppresses_progress(
 
     assert "QHAPAQ" in captured.out
     assert captured.err == ""
+
+
+def test_precision_filing_rejects_post_cutoff_original(tmp_path):
+    from qhapaq_finance.sec_filing_plan import precision_filing
+
+    bundle = _task6_fast_path_bundle(tmp_path)
+    accession = "0000320193-26-000020"
+    target = date(2026, 6, 27)
+    assert (
+        precision_filing(bundle.submissions.filings, accession, target, cutoff=date(2026, 7, 30))
+        is None
+    )
+    assert (
+        precision_filing(bundle.submissions.filings, accession, target, cutoff=date(2026, 7, 31))
+        is not None
+    )
+
+
+def test_task6_missing_opening_descriptor_keeps_precision_gap(tmp_path):
+    class MissingOpeningClient(_Task6SecClient):
+        def get(self, url: str) -> SecResponse:
+            response = super().get(url)
+            if "/submissions/" not in url:
+                return response
+            payload = json.loads(response.content)
+            recent = payload["filings"]["recent"]
+            index = recent["accessionNumber"].index("0000320193-25-000073")
+            size = len(recent["accessionNumber"])
+            for column in recent.values():
+                if isinstance(column, list) and len(column) == size:
+                    column.pop(index)
+            return SecResponse(
+                200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+            )
+
+    client = MissingOpeningClient()
+    identity = CompanyIdentity("AAPL", None, None, None, None, None, "0000320193", None)
+    result = AnalysisOrchestrator(
+        _task6_analysis_root(tmp_path),
+        sec_client_factory=lambda: client,  # type: ignore[arg-type]
+    )._recover_sec_evidence(identity)
+    assert result.status is AnalysisStatus.EVIDENCE_REQUIRED
+    assert result.snapshot is None
+    assert "total_debt_opening, 2025-06-28, 0000320193-25-000073" in result.reason
+    assert len(client.urls) == 4
+    assert all("000032019325000073" not in url for url in client.urls)

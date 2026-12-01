@@ -28,7 +28,7 @@ from .financial_temporal import TTMWindow
 
 if TYPE_CHECKING:
     from .analysis import CompanyIdentity
-    from .financial_canonicalization import SemanticEvidence
+    from .financial_canonicalization import RawFact, SemanticEvidence
     from .local_sec_corpus import LocalSecCorpus
 
 
@@ -48,10 +48,21 @@ class AccountingEvidenceGapKind(str, Enum):
 class AccountingEvidenceGap(AccountingError):
     """A typed accounting-evidence gap that filing-native facts may repair."""
 
-    def __init__(self, kind: AccountingEvidenceGapKind, metric_id: str) -> None:
+    def __init__(
+        self,
+        kind: AccountingEvidenceGapKind,
+        metric_id: str,
+        *,
+        target_end: date | None = None,
+        detail: str | None = None,
+        required_accession: str | None = None,
+    ) -> None:
         super().__init__(f"{kind.value}: {metric_id}")
         self.kind = kind
         self.metric_id = metric_id
+        self.target_end = target_end
+        self.detail = detail
+        self.required_accession = required_accession
 
 
 class AccountingEvidenceFailureKind(str, Enum):
@@ -64,10 +75,19 @@ class AccountingEvidenceFailureKind(str, Enum):
 class AccountingEvidenceFailure(AccountingError):
     """A typed accounting failure that filing-native evidence must not repair."""
 
-    def __init__(self, kind: AccountingEvidenceFailureKind, metric_id: str) -> None:
+    def __init__(
+        self,
+        kind: AccountingEvidenceFailureKind,
+        metric_id: str,
+        *,
+        target_end: date | None = None,
+        detail: str | None = None,
+    ) -> None:
         super().__init__(f"{kind.value}: {metric_id}")
         self.kind = kind
         self.metric_id = metric_id
+        self.target_end = target_end
+        self.detail = detail
 
 
 class DataState(str, Enum):
@@ -292,18 +312,44 @@ def accounting_evidence_spec_from_promoted_facts(
 
 
 def promote_local_sec_accounting_evidence(
-    corpus: LocalSecCorpus, identity: CompanyIdentity
+    corpus: LocalSecCorpus, identity: CompanyIdentity, *, cutoff: date | None = None
 ) -> tuple[dict[str, FinancialFact | DerivedFact], AccountingEvidenceSpec]:
     """Promote validated local SEC evidence into the generic accounting contract."""
 
     from .financial_canonicalization import extract_company_facts
+    from .sec_canonical_gate import reconcile_source_observations
 
     evidence = corpus.evidence(identity)
     raw_facts = extract_company_facts(
         evidence.companyfacts,
         source_identity=evidence.companyfacts_identity,
+        as_of=cutoff,
     )
-    return promote_sec_accounting_evidence(raw_facts)
+    attempted: set[tuple[str, date]] = set()
+    while True:
+        try:
+            return promote_sec_accounting_evidence(raw_facts)
+        except AccountingEvidenceGap as exc:
+            if exc.required_accession is None or exc.target_end is None:
+                raise
+            target = (exc.required_accession, exc.target_end)
+            if target in attempted:
+                raise
+            attempted.add(target)
+            native = corpus.debt_precision_facts(
+                identity, evidence, raw_facts, *target, cutoff=cutoff
+            )
+            if not native:
+                raise
+            reconciled = reconcile_source_observations((*raw_facts, *native))
+            if reconciled is None:
+                raise AccountingEvidenceFailure(
+                    AccountingEvidenceFailureKind.AMBIGUOUS_CONTEXT,
+                    exc.metric_id,
+                    target_end=exc.target_end,
+                    detail="conflicting native precision observations",
+                ) from exc
+            raw_facts = reconciled
 
 
 def promote_sec_accounting_evidence(
@@ -469,32 +515,45 @@ def promote_sec_accounting_evidence(
 
     promoter = MultiPeriodFinancialPromoter()
 
+    def accounting_error(
+        exc: FinancialPromotionError, policy: MetricPromotionPolicy
+    ) -> AccountingEvidenceGap | AccountingEvidenceFailure:
+        recoverable = {
+            FinancialPromotionFailureKind.MISSING_STANDARD_CONCEPT: (
+                AccountingEvidenceGapKind.MISSING_STANDARD_CONCEPT
+            ),
+            FinancialPromotionFailureKind.STANDARD_CONCEPT_COVERAGE_GAP: (
+                AccountingEvidenceGapKind.STANDARD_CONCEPT_COVERAGE_GAP
+            ),
+            FinancialPromotionFailureKind.REQUIRED_COMPONENT_MISSING: (
+                AccountingEvidenceGapKind.REQUIRED_COMPONENT_MISSING
+            ),
+            FinancialPromotionFailureKind.PERIOD_COVERAGE_GAP: (
+                AccountingEvidenceGapKind.PERIOD_COVERAGE_GAP
+            ),
+        }.get(exc.kind)
+        if recoverable is not None:
+            return AccountingEvidenceGap(
+                recoverable,
+                policy.metric_id,
+                target_end=policy.target_end,
+                detail=str(exc),
+                required_accession=exc.required_accession,
+            )
+        failure = (
+            AccountingEvidenceFailureKind.AMBIGUOUS_CONTEXT
+            if exc.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+            else AccountingEvidenceFailureKind.CANONICAL_INVARIANT
+        )
+        return AccountingEvidenceFailure(
+            failure, policy.metric_id, target_end=policy.target_end, detail=str(exc)
+        )
+
     def promote_required(policy: MetricPromotionPolicy) -> FinancialFact | DerivedFact:
         try:
             return promoter.promote(typed_facts, policy=policy)
         except FinancialPromotionError as exc:
-            recoverable = {
-                FinancialPromotionFailureKind.MISSING_STANDARD_CONCEPT: (
-                    AccountingEvidenceGapKind.MISSING_STANDARD_CONCEPT
-                ),
-                FinancialPromotionFailureKind.STANDARD_CONCEPT_COVERAGE_GAP: (
-                    AccountingEvidenceGapKind.STANDARD_CONCEPT_COVERAGE_GAP
-                ),
-                FinancialPromotionFailureKind.REQUIRED_COMPONENT_MISSING: (
-                    AccountingEvidenceGapKind.REQUIRED_COMPONENT_MISSING
-                ),
-                FinancialPromotionFailureKind.PERIOD_COVERAGE_GAP: (
-                    AccountingEvidenceGapKind.PERIOD_COVERAGE_GAP
-                ),
-            }.get(exc.kind)
-            if recoverable is not None:
-                raise AccountingEvidenceGap(recoverable, policy.metric_id) from exc
-            failure = (
-                AccountingEvidenceFailureKind.AMBIGUOUS_CONTEXT
-                if exc.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
-                else AccountingEvidenceFailureKind.CANONICAL_INVARIANT
-            )
-            raise AccountingEvidenceFailure(failure, policy.metric_id) from exc
+            raise accounting_error(exc, policy) from exc
 
     # Revenue defines the actual TTM accounting window.
     bootstrap_policies = accounting_evidence_policies()
@@ -561,12 +620,18 @@ def promote_sec_accounting_evidence(
     for metric_id, policy in component_policies.items():
         try:
             promoted[metric_id] = promoter.promote(typed_facts, policy=policy)
-        except FinancialPromotionError:
+        except FinancialPromotionError as exc:
+            if policy.derivation == "book_debt" and (
+                exc.required_accession is not None
+                or exc.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+            ):
+                raise accounting_error(exc, policy) from exc
             # A policy records unavailable evidence as missing at the component
             # boundary; it never fabricates a reported numeric zero.
             continue
 
-    return promoted, accounting_evidence_spec_from_promoted_facts(promoted)
+    spec = accounting_evidence_spec_from_promoted_facts(promoted)
+    return promoted, spec
 
 
 class InvestedCapitalPair(BaseModel):

@@ -33,6 +33,7 @@ from .financial_promotion import (
     PromotionStrategy,
     accounting_evidence_policies,
 )
+from .sec_evidence_provider import SecFilingDescriptor
 
 _XBRLI = "http://www.xbrl.org/2003/instance"
 _XBRLDI = "http://xbrl.org/2006/xbrldi"
@@ -81,6 +82,110 @@ class _Context:
     start: date | None
     end: date
     dimensions: tuple[str, ...]
+
+
+def verify_filing_artifacts(
+    cik: str | None,
+    filing: SecFilingDescriptor,
+    records: list[dict[str, object]],
+    issuer_root: Path,
+    fiscal_identity: tuple[int, str] | None,
+) -> VerifiedFilingArtifacts:
+    """Validate exported or archived filing records against the selected original."""
+    if cik is None or filing.report_date is None or not records:
+        raise ValueError("filing export identity is incomplete")
+    root = issuer_root.resolve()
+    artifacts: list[FilingArtifact] = []
+    seen_paths: set[Path] = set()
+    for record in records:
+        artifact_kind = record.get("artifact_kind")
+        if artifact_kind not in {"filing-index", "filing-artifact"}:
+            raise ValueError("filing export record has unsupported artifact kind")
+        expected = {
+            "accession": filing.accession,
+            "form": filing.form,
+            "filing_date": filing.filing_date,
+            "report_date": filing.report_date,
+        }
+        if any(record.get(key) != value for key, value in expected.items()):
+            raise ValueError("filing export record disagrees with its plan")
+        path_value = record.get("path")
+        checksum = record.get("sha256")
+        if not isinstance(path_value, str) or not isinstance(checksum, str):
+            raise ValueError("filing export record is malformed")
+        relative = Path(path_value)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("filing export path escapes issuer root")
+        path = (issuer_root / relative).resolve()
+        if root not in path.parents or path in seen_paths or not path.is_file():
+            raise ValueError("filing export path is absent or duplicated")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+            raise ValueError("filing export checksum mismatch")
+        seen_paths.add(path)
+        if artifact_kind == "filing-artifact":
+            artifacts.append(FilingArtifact(path, checksum))
+
+    if not artifacts:
+        raise ValueError("filing export contains no filing artifacts")
+
+    filing_identity = fiscal_identity
+    if filing_identity is None:
+        raise ValueError("filing fiscal identity is unavailable")
+    fiscal_year, fiscal_period = filing_identity
+    return VerifiedFilingArtifacts(
+        filing.accession,
+        filing.form,
+        date.fromisoformat(filing.filing_date),
+        date.fromisoformat(filing.report_date),
+        fiscal_year,
+        fiscal_period,
+        cik,
+        tuple(artifacts),
+    )
+
+
+def debt_precision_observations(
+    observations: tuple[RawFact, ...],
+    native: FilingNativeEvidence,
+    accession: str,
+    target_end: date,
+) -> tuple[RawFact, ...]:
+    """Attach native precision only to already selected debt identities."""
+
+    def key(fact: RawFact) -> tuple[object, ...]:
+        return (
+            fact.taxonomy,
+            fact.concept,
+            fact.unit,
+            fact.period_kind,
+            fact.start,
+            fact.end,
+            fact.fiscal_year,
+            fact.fiscal_period,
+            fact.filing_form,
+            fact.accession,
+            fact.filing_date,
+            fact.dimensions,
+            fact.consolidated,
+        )
+
+    identities = {
+        key(fact)
+        for fact in observations
+        if fact.accession == accession
+        and fact.end == target_end
+        and fact.taxonomy == "us-gaap"
+        and fact.concept in {"LongTermDebt", "LongTermDebtCurrent", "LongTermDebtNoncurrent"}
+        and fact.unit == "USD"
+        and fact.period_kind is PeriodKind.INSTANT
+        and not fact.dimensions
+        and fact.consolidated
+    }
+    return tuple(
+        fact
+        for fact in native.raw_facts
+        if fact.xbrl_decimals is not None and key(fact) in identities
+    )
 
 
 def parse_filing_native_evidence(

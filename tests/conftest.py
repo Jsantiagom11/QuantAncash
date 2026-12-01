@@ -19,6 +19,7 @@ from qhapaq_finance.risk_free_evidence import (
     TreasuryObservation,
     cache_treasury_observations,
 )
+from tests.aapl_debt_precision import install_aapl_opening_fixture
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 AAPL_SEC_FIXTURE = REPOSITORY_ROOT / "tests/fixtures/sec_corpus/AAPL"
@@ -66,7 +67,9 @@ def pytest_sessionfinish() -> None:
 
 
 def _copy_aapl_sec_corpus(root: Path) -> None:
-    shutil.copytree(AAPL_SEC_FIXTURE, root / "data/cache/sec_corpus_live/AAPL")
+    issuer_root = root / "data/cache/sec_corpus_live/AAPL"
+    shutil.copytree(AAPL_SEC_FIXTURE, issuer_root)
+    install_aapl_opening_fixture(issuer_root)
 
 
 def _period(index: int) -> date:

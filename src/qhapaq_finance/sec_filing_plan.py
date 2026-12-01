@@ -160,6 +160,29 @@ def select_filing_fallback(
     return FilingFallbackPlan(reason, filings)
 
 
+def precision_filing(
+    filings: tuple[SecFilingDescriptor, ...],
+    accession: str,
+    target_end: date,
+    *,
+    cutoff: date | None = None,
+) -> SecFilingDescriptor | None:
+    """Locate the exact original supplying the balance, including comparative facts."""
+    matches = tuple(
+        filing
+        for filing in filings
+        if filing.accession == accession
+        and not filing.amendment
+        and filing.form in {"10-K", "10-Q"}
+        and filing.report_date is not None
+        and target_end
+        <= date.fromisoformat(filing.report_date)
+        <= date.fromisoformat(filing.filing_date)
+        and (cutoff is None or date.fromisoformat(filing.filing_date) <= cutoff)
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 def _filing(
     filings: tuple[SecFilingDescriptor, ...],
     *,

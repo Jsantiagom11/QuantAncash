@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -40,12 +39,15 @@ from .sec_evidence_provider import (
 from .sec_filing_plan import (
     filing_fact_identities,
     filing_requirement_context,
-    plan_filing_fallback,
+    precision_filing,
+    select_filing_fallback,
 )
 from .sec_filing_xbrl import (
-    FilingArtifact,
+    FilingNativeEvidence,
     VerifiedFilingArtifacts,
+    debt_precision_observations,
     parse_filing_native_evidence,
+    verify_filing_artifacts,
 )
 from .universe import DomainRegistry, UniverseError
 
@@ -491,7 +493,9 @@ class AnalysisOrchestrator:
             for item in plan.evidence_plan.items
         )
 
-    def _recover_sec_evidence(self, identity: CompanyIdentity) -> _SecRecoveryResult:
+    def _recover_sec_evidence(
+        self, identity: CompanyIdentity, *, cutoff: date | None = None
+    ) -> _SecRecoveryResult:
         """Run one SEC fast path and at most one filing-native fallback phase."""
         self._emit(AnalysisProgressKind.FAST_PATH_ACQUISITION_STARTED)
         try:
@@ -503,6 +507,7 @@ class AnalysisOrchestrator:
             raw_facts = extract_company_facts(
                 bundle.companyfacts,
                 source_identity=bundle.companyfacts_staged.sha256,
+                as_of=cutoff,
             )
             gate = evaluate_sec_canonical_gate(raw_facts)
             if gate.state is SecCanonicalGateState.READY:
@@ -521,50 +526,79 @@ class AnalysisOrchestrator:
                 raise ValueError("GAP SEC gate has no typed reason")
 
             self._emit(AnalysisProgressKind.CANONICAL_GATE_GAP, gate.reason.value)
-            fallback = plan_filing_fallback(
-                gate.reason,
-                bundle.submissions,
-                filing_requirement_context(bundle.submissions.filings, raw_facts),
+            eligible = tuple(
+                filing
+                for filing in bundle.submissions.filings
+                if cutoff is None or date.fromisoformat(filing.filing_date) <= cutoff
             )
-            if fallback is None:
-                return _SecRecoveryResult(
-                    AnalysisStatus.EVIDENCE_REQUIRED,
-                    None,
-                    f"SEC canonical evidence gap: {gate.reason.value}",
-                )
-            if len({filing.accession for filing in fallback.filings}) != len(
-                fallback.filings
-            ) or any(
-                filing.amendment or filing.form not in {"10-K", "10-Q"}
-                for filing in fallback.filings
-            ):
-                raise ValueError("filing fallback plan violates original-filing invariant")
-
-            self._emit(AnalysisProgressKind.FILING_FALLBACK_STARTED, gate.reason.value)
             issuer_root = self.root / "data/cache/sec_corpus_live" / identity.ticker
-            verified = tuple(
-                self._verified_filing_artifacts(
-                    identity,
-                    filing,
-                    export_sec_filing(
-                        client,
-                        staging_root=self.root / "data/raw/sec",
-                        issuer_root=issuer_root,
-                        ticker=identity.ticker,
-                        cik=identity.cik or "",
-                        filing=filing,
-                    ),
-                    issuer_root,
-                    raw_facts,
+
+            def acquire(filings: tuple[SecFilingDescriptor, ...]) -> FilingNativeEvidence:
+                verified = tuple(
+                    self._verified_filing_artifacts(
+                        identity,
+                        filing,
+                        export_sec_filing(
+                            client,
+                            staging_root=self.root / "data/raw/sec",
+                            issuer_root=issuer_root,
+                            ticker=identity.ticker,
+                            cik=identity.cik or "",
+                            filing=filing,
+                        ),
+                        issuer_root,
+                        raw_facts,
+                    )
+                    for filing in filings
                 )
-                for filing in fallback.filings
-            )
-            filing_evidence = parse_filing_native_evidence(verified)
-            self._emit(AnalysisProgressKind.FILING_FALLBACK_COMPLETED, gate.reason.value)
-            post_fallback = evaluate_sec_canonical_gate(
-                (*raw_facts, *filing_evidence.raw_facts),
-                semantic_extensions=filing_evidence.semantic_extensions,
-            )
+                return parse_filing_native_evidence(verified)
+
+            post_fallback = gate
+            attempted: set[tuple[str, date]] = set()
+            parsed: dict[str, FilingNativeEvidence] = {}
+            fallback_started = False
+            semantic_extensions = None
+            while post_fallback.state is SecCanonicalGateState.GAP:
+                reason = post_fallback.reason
+                diagnostic = post_fallback.diagnostic
+                if diagnostic is not None and diagnostic.required_accession is not None:
+                    if diagnostic.target_end is None:
+                        break
+                    target = (diagnostic.required_accession, diagnostic.target_end)
+                    filing = precision_filing(eligible, *target)
+                    if target in attempted or filing is None:
+                        break
+                    attempted.add(target)
+                    if not fallback_started:
+                        self._emit(AnalysisProgressKind.FILING_FALLBACK_STARTED)
+                        fallback_started = True
+                    native = parsed.get(filing.accession)
+                    if native is None:
+                        native = acquire((filing,))
+                        parsed[filing.accession] = native
+                    precision = debt_precision_observations(raw_facts, native, *target)
+                    if not precision:
+                        break
+                    raw_facts = (*raw_facts, *precision)
+                else:
+                    if fallback_started or reason is None:
+                        break
+                    fallback = select_filing_fallback(
+                        reason, eligible, filing_requirement_context(eligible, raw_facts)
+                    )
+                    if fallback is None:
+                        break
+                    self._emit(AnalysisProgressKind.FILING_FALLBACK_STARTED)
+                    fallback_started = True
+                    native = acquire(fallback.filings)
+                    parsed.update((filing.accession, native) for filing in fallback.filings)
+                    raw_facts = (*raw_facts, *native.raw_facts)
+                    semantic_extensions = native.semantic_extensions
+                post_fallback = evaluate_sec_canonical_gate(
+                    raw_facts, semantic_extensions=semantic_extensions
+                )
+            if fallback_started:
+                self._emit(AnalysisProgressKind.FILING_FALLBACK_COMPLETED)
             if post_fallback.state is SecCanonicalGateState.READY:
                 if post_fallback.snapshot is None:
                     raise ValueError("READY SEC gate has no accounting snapshot")
@@ -577,10 +611,17 @@ class AnalysisOrchestrator:
                 )
             if post_fallback.state is SecCanonicalGateState.GAP:
                 reason = post_fallback.reason or gate.reason
+                diagnostic = post_fallback.diagnostic
+                target_detail = (
+                    f" ({diagnostic.metric_id}, {diagnostic.target_end}, "
+                    f"{diagnostic.required_accession})"
+                    if diagnostic is not None and diagnostic.required_accession is not None
+                    else ""
+                )
                 return _SecRecoveryResult(
                     AnalysisStatus.EVIDENCE_REQUIRED,
                     None,
-                    f"SEC canonical evidence gap after fallback: {reason.value}",
+                    f"SEC canonical evidence gap after fallback: {reason.value}{target_detail}",
                 )
             return self._blocked_sec_recovery(post_fallback.reason)
         except Exception:
@@ -607,55 +648,12 @@ class AnalysisOrchestrator:
         issuer_root: Path,
         raw_facts: tuple[RawFact, ...],
     ) -> VerifiedFilingArtifacts:
-        if identity.cik is None or filing.report_date is None or not records:
-            raise ValueError("filing export identity is incomplete")
-        root = issuer_root.resolve()
-        artifacts: list[FilingArtifact] = []
-        seen_paths: set[Path] = set()
-        for record in records:
-            artifact_kind = record.get("artifact_kind")
-            if artifact_kind not in {"filing-index", "filing-artifact"}:
-                raise ValueError("filing export record has unsupported artifact kind")
-            expected = {
-                "accession": filing.accession,
-                "form": filing.form,
-                "filing_date": filing.filing_date,
-                "report_date": filing.report_date,
-            }
-            if any(record.get(key) != value for key, value in expected.items()):
-                raise ValueError("filing export record disagrees with its plan")
-            path_value = record.get("path")
-            checksum = record.get("sha256")
-            if not isinstance(path_value, str) or not isinstance(checksum, str):
-                raise ValueError("filing export record is malformed")
-            relative = Path(path_value)
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("filing export path escapes issuer root")
-            path = (issuer_root / relative).resolve()
-            if root not in path.parents or path in seen_paths or not path.is_file():
-                raise ValueError("filing export path is absent or duplicated")
-            if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
-                raise ValueError("filing export checksum mismatch")
-            seen_paths.add(path)
-            if artifact_kind == "filing-artifact":
-                artifacts.append(FilingArtifact(path, checksum))
-
-        if not artifacts:
-            raise ValueError("filing export contains no filing artifacts")
-
-        filing_identity = filing_fact_identities(raw_facts).get(filing.accession)
-        if filing_identity is None:
-            raise ValueError("filing fiscal identity is unavailable")
-        fiscal_year, fiscal_period = filing_identity
-        return VerifiedFilingArtifacts(
-            filing.accession,
-            filing.form,
-            date.fromisoformat(filing.filing_date),
-            date.fromisoformat(filing.report_date),
-            fiscal_year,
-            fiscal_period,
+        return verify_filing_artifacts(
             identity.cik,
-            tuple(artifacts),
+            filing,
+            records,
+            issuer_root,
+            filing_fact_identities(raw_facts).get(filing.accession),
         )
 
     @staticmethod

@@ -1,6 +1,7 @@
 import json
 from dataclasses import fields, replace
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from qhapaq_finance.financial_promotion import (
     PromotionStrategy,
     accounting_evidence_policies,
 )
+from tests.aapl_debt_precision import aapl_debt_observations
 
 
 def _instant(**changes: object) -> RawFact:
@@ -1252,12 +1254,273 @@ def test_uber_reported_tax_basis_reconciles_to_consolidated_profit() -> None:
     assert error.value.kind is FinancialPromotionFailureKind.PERIOD_COVERAGE_GAP
 
 
+def _endpoint_policy(metric: str) -> MetricPromotionPolicy:
+    return next(
+        policy
+        for policy in accounting_evidence_policies(
+            opening_end=date(2025, 9, 30), closing_end=date(2026, 9, 30)
+        )
+        if policy.metric_id == metric
+    )
+
+
+def _debt_evidence() -> tuple[RawFact, ...]:
+    amounts = {
+        "LongTermDebt": 15_664,
+        "DebtInstrumentCarryingAmount": 15_787,
+        "DebtInstrumentUnamortizedDiscountPremiumAndDebtIssuanceCostsNet": 123,
+        "CommercialPaper": 0,
+    }
+    return tuple(_balance_fact(concept, value) for concept, value in amounts.items())
+
+
+def _balance_fact(concept: str, value: float, **changes: object) -> RawFact:
+    return replace(
+        _instant(
+            fact_id=concept,
+            concept=concept,
+            value=value,
+            end=date(2026, 9, 30),
+            filing_date=date(2026, 11, 4),
+            filing_form="10-Q",
+            fiscal_period="Q3",
+            fiscal_year=2026,
+        ),
+        **changes,
+    )
+
+
+def test_accounting_debt_accepts_verified_carrying_amount_with_lineage() -> None:
+    evidence = _debt_evidence()
+    result = MultiPeriodFinancialPromoter().promote(evidence, policy=_endpoint_policy("total_debt"))
+    assert result.value == 15_664
+    assert result.concept == "LongTermDebt"
+    assert result.source_fact_ids == tuple(fact.fact_id for fact in evidence)
+    assert result.source_accessions == tuple(fact.accession for fact in evidence)
+
+
+@pytest.mark.parametrize("difference", (0, 1))
+def test_accounting_debt_compares_aggregate_to_complete_components(difference: int) -> None:
+    evidence = _debt_evidence() + (
+        _balance_fact("LongTermDebtCurrent", 100),
+        _balance_fact("LongTermDebtNoncurrent", 15_564 + difference),
+    )
+    evidence = tuple(
+        replace(f, xbrl_value=Decimal(str(f.value)), xbrl_decimals="INF") for f in evidence
+    )
+    promoter = MultiPeriodFinancialPromoter()
+    policy = _endpoint_policy("total_debt")
+    if difference:
+        with pytest.raises(FinancialPromotionError) as error:
+            promoter.promote(evidence, policy=policy)
+        assert error.value.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+    else:
+        result = promoter.promote(evidence, policy=policy)
+        assert result.value == 15_664
+        assert "LongTermDebt" not in result.source_fact_ids
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "paper_missing",
+        "paper_positive",
+        "other_borrowings",
+        "missing_cost",
+        "other_filing",
+        "gross_conflict",
+        "aggregate_conflict",
+        "partial_conflict",
+        "dimension",
+        "currency",
+        "stale",
+        "future",
+    ),
+)
+def test_accounting_debt_rejects_unproven_aggregate(case: str) -> None:
+    aggregate, gross, costs, paper = _debt_evidence()
+    evidence = {
+        "paper_missing": (aggregate, gross, costs),
+        "paper_positive": (aggregate, gross, costs, replace(paper, value=10)),
+        "other_borrowings": (*_debt_evidence(), _balance_fact("ShortTermBorrowings", 10)),
+        "missing_cost": (aggregate, gross, paper),
+        "other_filing": (aggregate, gross, replace(costs, accession="different"), paper),
+        "gross_conflict": (aggregate, replace(gross, value=15_788), costs, paper),
+        "aggregate_conflict": (*_debt_evidence(), replace(aggregate, value=15_665)),
+        "partial_conflict": (*_debt_evidence(), _balance_fact("LongTermDebtNoncurrent", 16_000)),
+        "dimension": (replace(aggregate, dimensions=("axis",)), gross, costs, paper),
+        "currency": (replace(aggregate, unit="EUR"), gross, costs, paper),
+        "stale": (replace(aggregate, end=date(2025, 9, 30)), gross, costs, paper),
+        "future": tuple(
+            f
+            for f in (replace(aggregate, filing_date=date(2026, 12, 1)), gross, costs, paper)
+            if f.filing_date <= date(2026, 11, 27)
+        ),
+    }[case]
+    with pytest.raises(FinancialPromotionError):
+        MultiPeriodFinancialPromoter().promote(evidence, policy=_endpoint_policy("total_debt"))
+
+
+@pytest.mark.parametrize(
+    ("metric", "endpoint"),
+    (("net_ppe_opening", date(2025, 9, 30)), ("net_ppe", date(2026, 9, 30))),
+)
+def test_accounting_ppe_requires_exact_date_and_approved_basis(metric: str, endpoint: date) -> None:
+    standard = "PropertyPlantAndEquipmentNet"
+    lease_inclusive = (
+        "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAsset"
+        "AfterAccumulatedDepreciationAndAmortization"
+    )
+    policy = _endpoint_policy(metric)
+    promoter = MultiPeriodFinancialPromoter()
+    exact = _balance_fact(standard, 10, end=endpoint)
+    stale = replace(exact, end=date(2024, 9, 30))
+    wrong_basis = _balance_fact(lease_inclusive, 14, end=endpoint)
+    assert policy.target_end == endpoint
+    assert promoter.promote((stale, exact), policy=policy).value == 10
+    for fact in (stale, wrong_basis, replace(exact, dimensions=("axis",))):
+        with pytest.raises(FinancialPromotionError):
+            promoter.promote((fact,), policy=policy)
+
+
+def test_accounting_historical_debt_requires_coverage_for_reported_paper() -> None:
+    current = _balance_fact("LongTermDebtCurrent", 100)
+    noncurrent = _balance_fact("LongTermDebtNoncurrent", 500)
+    paper = _balance_fact("CommercialPaper", 10)
+    promoter = MultiPeriodFinancialPromoter()
+    policy = _endpoint_policy("total_debt")
+
+    assert promoter.promote((current, noncurrent), policy=policy).value == 600
+    assert promoter.promote((current, noncurrent, paper), policy=policy).value == 610
+    with pytest.raises(FinancialPromotionError) as error:
+        promoter.promote(
+            (current, noncurrent, replace(paper, accession="different")), policy=policy
+        )
+    assert error.value.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+
+
+def test_accounting_debt_coalesces_repeated_same_filing_observations() -> None:
+    evidence = _debt_evidence()
+    duplicate = replace(evidence[0], fact_id="reported-in-debt-note")
+    promoter = MultiPeriodFinancialPromoter()
+    policy = _endpoint_policy("total_debt")
+    first = promoter.promote((*evidence, duplicate), policy=policy)
+    second = promoter.promote((duplicate, *evidence), policy=policy)
+    assert first == second
+    assert first.value == 15_664
+
+
 @pytest.fixture(scope="module")
 def gate_remediation_facts() -> tuple[RawFact, ...]:
     path = Path(__file__).parent / "fixtures/sec_corpus/AAPL/companyfacts.json"
-    return extract_company_facts(
-        json.loads(path.read_bytes()), source_identity="fixture", as_of=date(2026, 11, 27)
+    return (
+        extract_company_facts(
+            json.loads(path.read_bytes()), source_identity="fixture", as_of=date(2026, 11, 27)
+        )
+        + aapl_debt_observations()
     )
+
+
+def _gate_replacing_closing_debt(facts, replacement):
+    from qhapaq_finance.sec_canonical_gate import evaluate_sec_canonical_gate
+
+    closing = date(2026, 6, 27)
+    debt_concepts = {
+        "LongTermDebt",
+        "LongTermDebtCurrent",
+        "LongTermDebtNoncurrent",
+        "CommercialPaper",
+        "DebtInstrumentCarryingAmount",
+        "DebtInstrumentUnamortizedDiscountPremiumAndDebtIssuanceCostsNet",
+        "ShortTermBorrowings",
+        "DebtCurrent",
+        "ShortTermDebtCurrent",
+        "ShortTermBankLoansAndNotesPayable",
+    }
+    retained = tuple(f for f in facts if f.end != closing or f.concept not in debt_concepts)
+    additions = tuple(replace(f, end=closing) for f in replacement)
+    return evaluate_sec_canonical_gate(retained + additions)
+
+
+@pytest.mark.parametrize("reported_paper", (None, 10))
+def test_gate_blocks_long_term_debt_conflict_even_with_paper(
+    gate_remediation_facts, reported_paper
+):
+    aggregate, gross, costs, paper = _debt_evidence()
+    balance = (
+        aggregate,
+        gross,
+        costs,
+        *((replace(paper, value=reported_paper),) if reported_paper is not None else ()),
+        _balance_fact("LongTermDebtCurrent", 100),
+        _balance_fact("LongTermDebtNoncurrent", 100),
+    )
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts,
+        tuple(replace(f, xbrl_value=Decimal(str(f.value)), xbrl_decimals="INF") for f in balance),
+    )
+    assert result.snapshot is None
+    assert result.reason.value == "AMBIGUOUS_CONTEXT"
+    assert result.diagnostic.metric_id == "total_debt"
+
+
+@pytest.mark.parametrize(
+    "concept", ("DebtCurrent", "ShortTermDebtCurrent", "ShortTermBankLoansAndNotesPayable")
+)
+def test_gate_blocks_unreconciled_additional_current_debt(gate_remediation_facts, concept):
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts, (*_debt_evidence(), _balance_fact(concept, 40))
+    )
+    assert result.snapshot is None
+    assert result.reason.value == "AMBIGUOUS_CONTEXT"
+    assert result.diagnostic.metric_id == "total_debt"
+
+
+def test_gate_accepts_reconciled_long_term_and_separate_paper(gate_remediation_facts):
+    aggregate, gross, costs, paper = _debt_evidence()
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts,
+        (
+            aggregate,
+            gross,
+            costs,
+            replace(paper, value=10),
+            _balance_fact("LongTermDebtCurrent", 100),
+            _balance_fact("LongTermDebtNoncurrent", 15_564),
+        ),
+    )
+    assert result.snapshot is not None, result
+    assert result.snapshot.debt == 15_674
+
+
+@pytest.mark.parametrize(
+    ("older_accession", "newer_accession"),
+    (("z-older", "a-newer"), ("a-older", "z-newer")),
+)
+def test_gate_debt_uses_latest_available_complete_context(
+    gate_remediation_facts, older_accession, newer_accession
+):
+    def components(accession, filed, current, noncurrent, paper):
+        return tuple(
+            _balance_fact(
+                concept,
+                value,
+                accession=accession,
+                filing_date=filed,
+                fact_id=f"{accession}:{concept}",
+            )
+            for concept, value in (
+                ("LongTermDebtCurrent", current),
+                ("LongTermDebtNoncurrent", noncurrent),
+                ("CommercialPaper", paper),
+            )
+        )
+
+    older = components(older_accession, date(2026, 11, 4), 10, 100, 35)
+    newer = components(newer_accession, date(2026, 11, 5), 20, 80, 0)
+    result = _gate_replacing_closing_debt(gate_remediation_facts, older + newer)
+    assert result.snapshot is not None, result
+    assert result.snapshot.debt == 100
 
 
 def test_gate_pretax_ignores_other_currency_before_checking_conflicts(gate_remediation_facts):
@@ -1284,49 +1547,133 @@ def test_gate_pretax_ignores_other_currency_before_checking_conflicts(gate_remed
     assert evaluate_sec_canonical_gate((*eligible, conflict)).snapshot is None
 
 
-def _endpoint_policy(metric: str) -> MetricPromotionPolicy:
-    return next(
-        policy
-        for policy in accounting_evidence_policies(
-            opening_end=date(2025, 9, 30), closing_end=date(2026, 9, 30)
+@pytest.mark.parametrize("later_filing", (False, True))
+def test_gate_debt_requires_unambiguous_context_and_explicit_paper(
+    gate_remediation_facts, later_filing
+):
+    older = (
+        _balance_fact("LongTermDebtCurrent", 10),
+        _balance_fact("LongTermDebtNoncurrent", 100),
+        _balance_fact("CommercialPaper", 35),
+    )
+    newer = tuple(
+        replace(
+            f,
+            accession="later",
+            filing_date=date(2026, 11, 5 if later_filing else 4),
+            value=f.value + 1,
         )
-        if policy.metric_id == metric
+        for f in older[:2]
     )
+    result = _gate_replacing_closing_debt(gate_remediation_facts, older + newer)
+    assert result.snapshot is None
+    assert result.reason.value == "AMBIGUOUS_CONTEXT"
+    assert result.diagnostic.metric_id == "total_debt"
 
 
-def _balance_fact(concept: str, value: float, **changes: object) -> RawFact:
-    return replace(
-        _instant(
-            fact_id=concept,
-            concept=concept,
-            value=value,
-            end=date(2026, 9, 30),
-            filing_date=date(2026, 11, 4),
-            filing_form="10-Q",
-            fiscal_period="Q3",
-            fiscal_year=2026,
+@pytest.mark.parametrize("paper", (None, 0, 10))
+@pytest.mark.parametrize(
+    ("aggregate", "precision", "expected_debt"),
+    ((15_664, None, None), (15_664, "INF", None), (200, None, 200), (200, -1, 200), (210, -1, 207)),
+)
+def test_gate_reconciles_long_term_debt_without_promotion_schedule(
+    gate_remediation_facts, paper, aggregate, precision, expected_debt
+):
+    reported = _balance_fact("LongTermDebt", aggregate)
+    components = (
+        _balance_fact("LongTermDebtCurrent", 100),
+        _balance_fact("LongTermDebtNoncurrent", (expected_debt or 200) - 100),
+    )
+    balance = (reported, *components)
+    if precision is not None:
+        balance = tuple(
+            replace(
+                f,
+                xbrl_value=Decimal(str(f.value)),
+                xbrl_decimals=precision if f is reported else "INF",
+            )
+            for f in balance
+        )
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts,
+        (*balance, *((_balance_fact("CommercialPaper", paper),) if paper is not None else ())),
+    )
+    if expected_debt is None:
+        assert result.snapshot is None
+        assert result.diagnostic.metric_id == "total_debt"
+        assert result.reason.value == (
+            "REQUIRED_COMPONENT_MISSING" if precision is None else "AMBIGUOUS_CONTEXT"
+        )
+    else:
+        assert result.snapshot is not None, result
+        assert result.snapshot.debt == expected_debt + (paper or 0)
+
+
+def test_aapl_companyfacts_alone_do_not_prove_reconciliation():
+    from qhapaq_finance.sec_canonical_gate import evaluate_sec_canonical_gate
+
+    raw = extract_company_facts(
+        json.loads(
+            (Path(__file__).parent / "fixtures/sec_corpus/AAPL/companyfacts.json").read_bytes()
         ),
-        **changes,
+        source_identity="fixture",
+        as_of=date(2026, 11, 27),
     )
+    result = evaluate_sec_canonical_gate(raw)
+    assert result.snapshot is None
+    assert result.reason.value == "REQUIRED_COMPONENT_MISSING"
+    assert result.diagnostic.metric_id == "total_debt"
+
+
+def test_gate_aapl_debt_reconciles_at_both_ends_with_original_precision(gate_remediation_facts):
+    from qhapaq_finance.sec_canonical_gate import evaluate_sec_canonical_gate
+
+    result = evaluate_sec_canonical_gate(gate_remediation_facts)
+    assert result.snapshot is not None, result
+    assert result.snapshot.debt == 84_344_000_000
+
+
+def test_gate_preserves_precise_components_when_coarser_aggregate_is_also_promotable(
+    gate_remediation_facts,
+):
+    facts = (
+        ("LongTermDebt", 210, -1),
+        ("DebtInstrumentCarryingAmount", 220, "INF"),
+        ("DebtInstrumentUnamortizedDiscountPremiumAndDebtIssuanceCostsNet", 10, "INF"),
+        ("LongTermDebtCurrent", 100, "INF"),
+        ("LongTermDebtNoncurrent", 107, "INF"),
+        ("CommercialPaper", 0, "INF"),
+    )
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts,
+        tuple(
+            _balance_fact(concept, amount, xbrl_value=Decimal(amount), xbrl_decimals=precision)
+            for concept, amount, precision in facts
+        ),
+    )
+    assert result.snapshot is not None, result
+    assert result.snapshot.debt == 207
 
 
 @pytest.mark.parametrize(
-    ("metric", "endpoint"),
-    (("net_ppe_opening", date(2025, 9, 30)), ("net_ppe", date(2026, 9, 30))),
+    "changes",
+    (
+        {"dimensions": ("instrument",), "consolidated": False},
+        {"unit": "EUR"},
+        {"filing_date": date(2026, 6, 26)},
+        {"concept": "FinanceLeaseLiability"},
+    ),
 )
-def test_accounting_ppe_requires_exact_date_and_approved_basis(metric: str, endpoint: date) -> None:
-    standard = "PropertyPlantAndEquipmentNet"
-    lease_inclusive = (
-        "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAsset"
-        "AfterAccumulatedDepreciationAndAmortization"
+def test_gate_does_not_compare_debt_from_a_different_perimeter(gate_remediation_facts, changes):
+    unrelated = replace(_balance_fact("LongTermDebt", 15_664), **changes)
+    result = _gate_replacing_closing_debt(
+        gate_remediation_facts,
+        (
+            unrelated,
+            _balance_fact("LongTermDebtCurrent", 100),
+            _balance_fact("LongTermDebtNoncurrent", 100),
+            _balance_fact("CommercialPaper", 10),
+        ),
     )
-    policy = _endpoint_policy(metric)
-    promoter = MultiPeriodFinancialPromoter()
-    exact = _balance_fact(standard, 10, end=endpoint)
-    stale = replace(exact, end=date(2024, 9, 30))
-    wrong_basis = _balance_fact(lease_inclusive, 14, end=endpoint)
-    assert policy.target_end == endpoint
-    assert promoter.promote((stale, exact), policy=policy).value == 10
-    for fact in (stale, wrong_basis, replace(exact, dimensions=("axis",))):
-        with pytest.raises(FinancialPromotionError):
-            promoter.promote((fact,), policy=policy)
+    assert result.snapshot is not None, result
+    assert result.snapshot.debt == 210

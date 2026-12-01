@@ -10,11 +10,21 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, DecimalException, localcontext
 from enum import Enum
 from typing import Literal
 
 XbrlDecimals = int | Literal["INF"]
+
+UNRESOLVED_CURRENT_BORROWINGS = (
+    "ShortTermBorrowings",
+    "DebtCurrent",
+    "ShortTermDebtCurrent",
+    "ShortTermBankLoansAndNotesPayable",
+    "OtherShortTermBorrowings",
+    "ConvertibleDebtCurrent",
+    "ConvertibleSubordinatedDebtCurrent",
+)
 
 
 class ProfileKind(str, Enum):
@@ -1096,3 +1106,47 @@ class CanonicalizationEngine:
             report_date,
             report_date,
         )
+
+
+def compatible_reported_amount(
+    observations: tuple[tuple[Decimal, XbrlDecimals | None], ...],
+) -> Decimal | None:
+    """Keep the most precise reported value when all observations support that point."""
+    declared: dict[XbrlDecimals, Decimal] = {}
+    for value, decimals in observations:
+        if decimals is None:
+            continue
+        if declared.setdefault(decimals, value) != value:
+            return None
+        if isinstance(decimals, int):
+            digits = value.as_tuple()
+            excess_offset = int(digits.exponent) + decimals
+            if excess_offset < 0 and any(digits.digits[excess_offset:]):
+                return None
+    if not declared:
+        return None
+
+    finest = max(
+        declared,
+        key=lambda decimals: (decimals == "INF", int(decimals) if decimals != "INF" else 0),
+    )
+    best = declared[finest]
+    for value, decimals in observations:
+        if value == best:
+            continue
+        if not isinstance(decimals, int) or not _rounding_interval_contains(value, decimals, best):
+            return None
+    return best
+
+
+def _rounding_interval_contains(value: Decimal, decimals: int, candidate: Decimal) -> bool:
+    try:
+        radius = Decimal((0, (5,), -decimals - 1))
+        minimum_exponent = min(int(value.as_tuple().exponent), int(candidate.as_tuple().exponent))
+        with localcontext() as context:
+            context.prec = max(
+                context.prec, max(value.adjusted(), candidate.adjusted()) - minimum_exponent + 2
+            )
+            return abs(value - candidate) <= radius
+    except (DecimalException, OverflowError, ValueError):
+        return False
