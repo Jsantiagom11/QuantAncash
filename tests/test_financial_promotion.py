@@ -1282,3 +1282,51 @@ def test_gate_pretax_ignores_other_currency_before_checking_conflicts(gate_remed
     )
     assert result.snapshot == baseline.snapshot, result
     assert evaluate_sec_canonical_gate((*eligible, conflict)).snapshot is None
+
+
+def _endpoint_policy(metric: str) -> MetricPromotionPolicy:
+    return next(
+        policy
+        for policy in accounting_evidence_policies(
+            opening_end=date(2025, 9, 30), closing_end=date(2026, 9, 30)
+        )
+        if policy.metric_id == metric
+    )
+
+
+def _balance_fact(concept: str, value: float, **changes: object) -> RawFact:
+    return replace(
+        _instant(
+            fact_id=concept,
+            concept=concept,
+            value=value,
+            end=date(2026, 9, 30),
+            filing_date=date(2026, 11, 4),
+            filing_form="10-Q",
+            fiscal_period="Q3",
+            fiscal_year=2026,
+        ),
+        **changes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("metric", "endpoint"),
+    (("net_ppe_opening", date(2025, 9, 30)), ("net_ppe", date(2026, 9, 30))),
+)
+def test_accounting_ppe_requires_exact_date_and_approved_basis(metric: str, endpoint: date) -> None:
+    standard = "PropertyPlantAndEquipmentNet"
+    lease_inclusive = (
+        "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAsset"
+        "AfterAccumulatedDepreciationAndAmortization"
+    )
+    policy = _endpoint_policy(metric)
+    promoter = MultiPeriodFinancialPromoter()
+    exact = _balance_fact(standard, 10, end=endpoint)
+    stale = replace(exact, end=date(2024, 9, 30))
+    wrong_basis = _balance_fact(lease_inclusive, 14, end=endpoint)
+    assert policy.target_end == endpoint
+    assert promoter.promote((stale, exact), policy=policy).value == 10
+    for fact in (stale, wrong_basis, replace(exact, dimensions=("axis",))):
+        with pytest.raises(FinancialPromotionError):
+            promoter.promote((fact,), policy=policy)

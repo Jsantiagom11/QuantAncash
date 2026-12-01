@@ -159,6 +159,7 @@ def accounting_evidence_policies(
         ("PropertyPlantAndEquipmentNet",),
         "USD",
         PromotionStrategy.DIRECT_INSTANT,
+        target_end=closing_end,
     )
     net_intangibles = MetricPromotionPolicy(
         "net_intangibles",
