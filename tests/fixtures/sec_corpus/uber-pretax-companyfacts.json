@@ -1,0 +1,166 @@
+{
+  "cik": 1543151,
+  "entityName": "UBER TECHNOLOGIES, INC.",
+  "source_url": "https://data.sec.gov/api/xbrl/companyfacts/CIK0001543151.json",
+  "source_sha256": "0bab135a40ee6e9c564e1eab82b9951bce782bdaa4cb13eacdc091f251ed8529",
+  "facts": {
+    "us-gaap": {
+      "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments": {
+        "label": "Income (Loss) from Continuing Operations before Equity Method Investments, Income Taxes, Noncontrolling Interest",
+        "description": "Amount of income (loss) from continuing operations before deduction of income tax expense (benefit) and income (loss) attributable to noncontrolling interest, and addition of income (loss) from equity method investments.",
+        "units": {
+          "USD": [
+            {
+              "start": "2025-01-01",
+              "end": "2025-09-30",
+              "val": 5509000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            },
+            {
+              "start": "2025-01-01",
+              "end": "2025-12-31",
+              "val": 5800000000,
+              "accn": "0001543151-26-000015",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-13",
+              "frame": "CY2025"
+            },
+            {
+              "start": "2026-01-01",
+              "end": "2026-09-30",
+              "val": 4628000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            }
+          ]
+        }
+      },
+      "IncomeTaxExpenseBenefit": {
+        "label": "Income Tax Expense (Benefit)",
+        "description": "Amount of current income tax expense (benefit) and deferred income tax expense (benefit) pertaining to continuing operations.",
+        "units": {
+          "USD": [
+            {
+              "start": "2025-01-01",
+              "end": "2025-09-30",
+              "val": -4306000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            },
+            {
+              "start": "2025-01-01",
+              "end": "2025-12-31",
+              "val": -4346000000,
+              "accn": "0001543151-26-000015",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-13",
+              "frame": "CY2025"
+            },
+            {
+              "start": "2026-01-01",
+              "end": "2026-09-30",
+              "val": 1278000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            }
+          ]
+        }
+      },
+      "IncomeLossFromEquityMethodInvestments": {
+        "label": "Income (Loss) from Equity Method Investments",
+        "description": "Amount of income (loss) for proportionate share of equity method investee's income (loss).",
+        "units": {
+          "USD": [
+            {
+              "start": "2025-01-01",
+              "end": "2025-09-30",
+              "val": -39000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            },
+            {
+              "start": "2025-01-01",
+              "end": "2025-12-31",
+              "val": -53000000,
+              "accn": "0001543151-26-000015",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-13",
+              "frame": "CY2025"
+            },
+            {
+              "start": "2026-01-01",
+              "end": "2026-09-30",
+              "val": -83000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            }
+          ]
+        }
+      },
+      "ProfitLoss": {
+        "label": "Net Income (Loss), Including Portion Attributable to Noncontrolling Interest",
+        "description": "The consolidated profit or loss for the period, net of income taxes, including the portion attributable to the noncontrolling interest.",
+        "units": {
+          "USD": [
+            {
+              "start": "2025-01-01",
+              "end": "2025-09-30",
+              "val": 9776000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            },
+            {
+              "start": "2025-01-01",
+              "end": "2025-12-31",
+              "val": 10093000000,
+              "accn": "0001543151-26-000015",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-13",
+              "frame": "CY2025"
+            },
+            {
+              "start": "2026-01-01",
+              "end": "2026-09-30",
+              "val": 3267000000,
+              "accn": "0001543151-26-000041",
+              "fy": 2026,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2026-11-04"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -105,15 +105,15 @@ def evaluate_sec_canonical_gate(
 
 
 def _accounting_policy_surface() -> tuple[
+    frozenset[tuple[str, str, str]],
     frozenset[tuple[str, str]],
-    frozenset[str],
 ]:
-    concepts: set[tuple[str, str]] = set()
-    metrics: set[str] = set()
+    concepts: set[tuple[str, str, str]] = set()
+    metrics: set[tuple[str, str]] = set()
 
     def visit(policy: MetricPromotionPolicy) -> None:
-        metrics.add(policy.metric_id)
-        concepts.update((policy.taxonomy, concept) for concept in policy.concepts)
+        metrics.add((policy.metric_id, policy.unit))
+        concepts.update((policy.taxonomy, concept, policy.unit) for concept in policy.concepts)
         for nested in policy.dependencies + policy.alternatives:
             visit(nested)
 
@@ -132,11 +132,13 @@ def _reconcile_source_observations(
     groups: dict[tuple[object, ...], list[int]] = {}
 
     for index, fact in enumerate(raw_facts):
-        authorized = (fact.taxonomy, fact.concept) in authorized_concepts
+        authorized = (fact.taxonomy, fact.concept, fact.unit) in authorized_concepts
 
         if not authorized and semantic_extensions is not None:
             semantic = semantic_extensions.get((fact.taxonomy, fact.concept))
-            authorized = semantic is not None and semantic.target_metric in authorized_metrics
+            authorized = (
+                semantic is not None and (semantic.target_metric, fact.unit) in authorized_metrics
+            )
 
         if not authorized:
             continue

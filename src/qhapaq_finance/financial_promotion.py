@@ -66,6 +66,7 @@ class MetricPromotionPolicy:
     target_end: date | None = None
     taxonomy: str = "us-gaap"
     reporting_period_concept: str | None = None
+    require_alternative_agreement: bool = False
 
 
 ACCOUNTING_EVIDENCE_EXTERNAL_FIELDS = frozenset(
@@ -295,12 +296,33 @@ def accounting_evidence_policies(
         ),
         MetricPromotionPolicy(
             "pretax_income",
-            (
-                "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
-                "ExtraordinaryItemsNoncontrollingInterest",
-            ),
+            (),
             "USD",
-            PromotionStrategy.TTM_DURATION,
+            PromotionStrategy.ALTERNATIVE,
+            alternatives=(
+                MetricPromotionPolicy(
+                    "pretax_income",
+                    (
+                        "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+                        "ExtraordinaryItemsNoncontrollingInterest",
+                    ),
+                    "USD",
+                    PromotionStrategy.TTM_DURATION,
+                    target_end=closing_end,
+                ),
+                # The reported tax denominator may precede a separate equity-method result.
+                MetricPromotionPolicy(
+                    "pretax_income",
+                    (
+                        "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+                        "MinorityInterestAndIncomeLossFromEquityMethodInvestments",
+                    ),
+                    "USD",
+                    PromotionStrategy.TTM_DURATION,
+                    target_end=closing_end,
+                ),
+            ),
+            require_alternative_agreement=True,
         ),
         # Authorized component concepts.
         accounts_receivable,
@@ -724,7 +746,9 @@ class MultiPeriodFinancialPromoter:
                     FinancialPromotionFailureKind.MISSING_STANDARD_CONCEPT,
                 )
             facts = tuple(fact for fact in facts if fact.end <= anchor_end)
-        result = self.promote_ttm(facts, concept=concept)
+        result = self.promote_ttm(
+            tuple(fact for fact in facts if fact.unit == policy.unit), concept=concept
+        )
         if result.unit != policy.unit:
             raise FinancialPromotionError("policy unit mismatch")
         if any(
@@ -741,9 +765,10 @@ class MultiPeriodFinancialPromoter:
             raise FinancialPromotionError("alternative policy requires authorized representations")
 
         errors: list[FinancialPromotionError] = []
+        selected: FinancialFact | DerivedFact | None = None
         for alternative in policy.alternatives:
             try:
-                return self.promote(facts, policy=alternative)
+                result = self.promote(facts, policy=alternative)
             except FinancialPromotionError as exc:
                 if exc.kind not in {
                     FinancialPromotionFailureKind.MISSING_STANDARD_CONCEPT,
@@ -753,6 +778,22 @@ class MultiPeriodFinancialPromoter:
                 }:
                     raise
                 errors.append(exc)
+                continue
+
+            if not policy.require_alternative_agreement:
+                return result
+            if selected is None:
+                selected = result
+            elif self._duration_observations(facts, selected) != self._duration_observations(
+                facts, result
+            ):
+                raise FinancialPromotionError(
+                    "conflicting observations for complete duration alternatives",
+                    FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT,
+                )
+
+        if selected is not None:
+            return selected
 
         blocking_error = next(
             (
@@ -782,6 +823,16 @@ class MultiPeriodFinancialPromoter:
             "no authorized alternative representation can be promoted",
             gap.kind,
         ) from gap
+
+    def _duration_observations(
+        self, facts: tuple[RawFact, ...], result: FinancialFact | DerivedFact
+    ) -> frozenset[tuple[date | None, date, float]]:
+        input_ids = result.inputs if isinstance(result, DerivedFact) else (result.id,)
+        return frozenset(
+            (fact.start, fact.end, fact.value)
+            for fact in self._duration_candidates(facts, result.concept)
+            if fact.unit == result.unit and fact.fact_id in input_ids
+        )
 
     def _composite_duration(
         self, facts: tuple[RawFact, ...], policy: MetricPromotionPolicy

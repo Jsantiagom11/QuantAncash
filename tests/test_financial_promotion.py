@@ -1,3 +1,4 @@
+import json
 from dataclasses import fields, replace
 from datetime import date
 from pathlib import Path
@@ -1134,3 +1135,150 @@ def test_marketable_short_term_fallback_remains_available(metric_id: str, endpoi
     assert result.value == 20
     assert result.period_end == endpoint
     assert result.id == "short-term"
+
+
+_PRETAX_LEGACY = (
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+)
+_PRETAX_EXCLUDING_EQUITY = (
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+    "MinorityInterestAndIncomeLossFromEquityMethodInvestments"
+)
+
+
+def _pretax_policy() -> MetricPromotionPolicy:
+    return next(
+        item
+        for item in accounting_evidence_policies(closing_end=date(2026, 6, 30))
+        if item.metric_id == "pretax_income"
+    )
+
+
+@pytest.mark.parametrize("concept", (_PRETAX_LEGACY, _PRETAX_EXCLUDING_EQUITY))
+def test_pretax_registry_promotes_complete_single_concept(concept: str) -> None:
+    series = _revenue_duration_series(concept, 100)
+    promoted = MultiPeriodFinancialPromoter().promote(series, policy=_pretax_policy())
+    assert promoted.concept == concept
+    assert promoted.value == 120
+    assert promoted.inputs == tuple(item.fact_id for item in series)
+
+
+@pytest.mark.parametrize("offsets", ((1, 0, 0), (0, 1, 1), (0, 0, 0)))
+def test_pretax_registry_reconciles_complete_representations(offsets: tuple[int, ...]) -> None:
+    historical = _revenue_duration_series(_PRETAX_LEGACY, 100)
+    alternate = tuple(
+        replace(fact, value=fact.value + offset)
+        for fact, offset in zip(
+            _revenue_duration_series(_PRETAX_EXCLUDING_EQUITY, 100), offsets, strict=True
+        )
+    )
+    promoter = MultiPeriodFinancialPromoter()
+    if any(offsets):
+        with pytest.raises(FinancialPromotionError) as error:
+            promoter.promote(historical + alternate, policy=_pretax_policy())
+        assert error.value.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+    else:
+        assert promoter.promote(historical + alternate, policy=_pretax_policy()).concept == (
+            _PRETAX_LEGACY
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ("mixed", "stale", "segment", "foreign_unit", "incompatible", "ambiguous")
+)
+def test_pretax_registry_rejects_incompatible_evidence(case: str) -> None:
+    historical = _revenue_duration_series(_PRETAX_LEGACY, 100)
+    alternate = _revenue_duration_series(_PRETAX_EXCLUDING_EQUITY, 100)
+    facts = {
+        "mixed": historical[1:] + alternate[:1],
+        "stale": alternate[:1],
+        "segment": tuple(replace(fact, dimensions=("segment",)) for fact in alternate),
+        "foreign_unit": tuple(replace(fact, unit="EUR") for fact in alternate),
+        "incompatible": _revenue_duration_series("OperatingIncomeLoss", 100),
+        "ambiguous": historical + alternate + (replace(alternate[0], value=101),),
+    }[case]
+    with pytest.raises(FinancialPromotionError) as error:
+        MultiPeriodFinancialPromoter().promote(facts, policy=_pretax_policy())
+    if case == "ambiguous":
+        assert error.value.kind is FinancialPromotionFailureKind.AMBIGUOUS_CONTEXT
+
+
+def test_uber_reported_tax_basis_reconciles_to_consolidated_profit() -> None:
+    fixture = Path(__file__).parent / "fixtures/sec_corpus/uber-pretax-companyfacts.json"
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+    source = payload["source_sha256"]
+    assert payload["cik"] == 1543151
+    closing_end = date(2026, 9, 30)
+    policies = {
+        policy.metric_id: policy for policy in accounting_evidence_policies(closing_end=closing_end)
+    }
+    promoter = MultiPeriodFinancialPromoter()
+    facts = extract_company_facts(payload, source_identity=source, as_of=date(2026, 11, 27))
+    pretax = promoter.promote(facts, policy=policies["pretax_income"])
+    tax = promoter.promote(facts, policy=policies["income_tax_expense"])
+    equity = promoter.promote_ttm(facts, concept="IncomeLossFromEquityMethodInvestments")
+    profit = promoter.promote_ttm(facts, concept="ProfitLoss")
+
+    assert pretax.concept == _PRETAX_EXCLUDING_EQUITY
+    assert (pretax.value, tax.value, equity.value, profit.value) == (
+        4_919_000_000,
+        1_238_000_000,
+        -97_000_000,
+        3_584_000_000,
+    )
+    assert pretax.value - tax.value + equity.value == profit.value
+    assert tax.value / pretax.value == pytest.approx(0.25167717)
+
+    raw_by_id = {fact.fact_id: fact for fact in facts}
+    for result in (pretax, tax, equity, profit):
+        assert (result.period_start, result.period_end, result.unit) == (
+            date(2025, 10, 1),
+            closing_end,
+            "USD",
+        )
+        inputs = tuple(raw_by_id[identifier] for identifier in result.inputs)
+        assert tuple(fact.accession for fact in inputs) == (
+            "0001543151-26-000015",
+            "0001543151-26-000041",
+            "0001543151-26-000041",
+        )
+        assert {fact.source_identity for fact in inputs} == {source}
+
+    pre_filing_facts = extract_company_facts(
+        payload, source_identity=source, as_of=date(2026, 11, 3)
+    )
+    with pytest.raises(FinancialPromotionError) as error:
+        promoter.promote(pre_filing_facts, policy=policies["pretax_income"])
+    assert error.value.kind is FinancialPromotionFailureKind.PERIOD_COVERAGE_GAP
+
+
+@pytest.fixture(scope="module")
+def gate_remediation_facts() -> tuple[RawFact, ...]:
+    path = Path(__file__).parent / "fixtures/sec_corpus/AAPL/companyfacts.json"
+    return extract_company_facts(
+        json.loads(path.read_bytes()), source_identity="fixture", as_of=date(2026, 11, 27)
+    )
+
+
+def test_gate_pretax_ignores_other_currency_before_checking_conflicts(gate_remediation_facts):
+    from qhapaq_finance.sec_canonical_gate import evaluate_sec_canonical_gate
+
+    baseline = evaluate_sec_canonical_gate(gate_remediation_facts)
+    assert baseline.snapshot is not None, baseline
+    legacy = tuple(f for f in gate_remediation_facts if f.concept == _PRETAX_LEGACY)
+    assert legacy
+    alternative = tuple(
+        replace(f, concept=_PRETAX_EXCLUDING_EQUITY, fact_id=f"alternative:{f.fact_id}")
+        for f in legacy
+    )
+    eligible = gate_remediation_facts + alternative
+    assert evaluate_sec_canonical_gate(eligible).snapshot == baseline.snapshot
+    current = next(f for f in alternative if f.end == date(2026, 6, 27))
+    conflict = replace(current, value=current.value + 1, fact_id="additional-currency")
+    result = evaluate_sec_canonical_gate((*eligible, replace(conflict, unit="EUR")))
+    assert result.snapshot == baseline.snapshot, result
+    result = evaluate_sec_canonical_gate(
+        (*eligible, replace(current, unit="EUR"), replace(conflict, unit="EUR"))
+    )
+    assert result.snapshot == baseline.snapshot, result
+    assert evaluate_sec_canonical_gate((*eligible, conflict)).snapshot is None
