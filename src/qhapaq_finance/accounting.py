@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .analysis import CompanyIdentity
     from .financial_canonicalization import RawFact, SemanticEvidence
     from .local_sec_corpus import LocalSecCorpus
+    from .operating_working_capital import OWCCertification, OWCPolicy
 
 
 class AccountingError(ValueError):
@@ -215,6 +216,7 @@ class AccountingEvidenceSpec:
     invested_capital_opening_components: tuple[tuple[str, tuple[str, ...]], ...] = ()
     invested_capital_closing_components: tuple[tuple[str, tuple[str, ...]], ...] = ()
     legacy_invested_capital_adapter: bool = False
+    working_capital_certification: OWCCertification | None = None
 
 
 _GENERIC_IC_OPENING_COMPONENTS = (
@@ -356,6 +358,8 @@ def promote_sec_accounting_evidence(
     raw_facts: tuple[object, ...],
     *,
     semantic_extensions: Mapping[tuple[str, str], SemanticEvidence] | None = None,
+    working_capital_policy: OWCPolicy | None = None,
+    _working_capital_source_facts: tuple[RawFact, ...] | None = None,
 ) -> tuple[dict[str, FinancialFact | DerivedFact], AccountingEvidenceSpec]:
     """Promote already-validated SEC raw facts into the accounting contract."""
 
@@ -380,6 +384,10 @@ def promote_sec_accounting_evidence(
     if any(not isinstance(fact, RawFact) for fact in raw_facts):
         raise AccountingError("SEC accounting evidence requires RawFact values")
     typed_facts = tuple(fact for fact in raw_facts if isinstance(fact, RawFact))
+    if working_capital_policy is not None:
+        typed_facts = tuple(
+            fact for fact in typed_facts if fact.filing_date <= working_capital_policy.cutoff
+        )
 
     def policy_period_kind(
         policy: MetricPromotionPolicy,
@@ -587,12 +595,25 @@ def promote_sec_accounting_evidence(
         "net_operating_assets_closing",
     }
 
+    certification = None
+    promoted: dict[str, FinancialFact | DerivedFact] = {}
+    if working_capital_policy is not None:
+        from .operating_working_capital import OWC_METRICS, certify_operating_working_capital
+
+        certification = certify_operating_working_capital(
+            typed_facts if _working_capital_source_facts is None else _working_capital_source_facts,
+            working_capital_policy,
+            opening_end=opening_end,
+            closing_end=closing_end,
+            unit=revenue.unit,
+            semantic_extensions=semantic_extensions,
+        )
+        promoted.update(zip(OWC_METRICS, certification.facts, strict=True))
+
     # Everything used by FCFF / capital structure remains mandatory.
-    promoted = {
-        policy.metric_id: promote_required(policy)
-        for policy in policies
-        if policy.metric_id in required - noa_ids
-    }
+    for policy in policies:
+        if policy.metric_id in required - noa_ids and policy.metric_id not in promoted:
+            promoted[policy.metric_id] = promote_required(policy)
 
     # Invested capital is an optional analytical extension, but only as a
     # temporally homogeneous opening/closing pair.
@@ -618,6 +639,8 @@ def promote_sec_accounting_evidence(
     if set(component_policies) != _GENERIC_IC_METRIC_IDS:
         raise AccountingError("invested-capital component promotion policies are incomplete")
     for metric_id, policy in component_policies.items():
+        if metric_id in promoted:
+            continue
         try:
             promoted[metric_id] = promoter.promote(typed_facts, policy=policy)
         except FinancialPromotionError as exc:
@@ -631,7 +654,7 @@ def promote_sec_accounting_evidence(
             continue
 
     spec = accounting_evidence_spec_from_promoted_facts(promoted)
-    return promoted, spec
+    return promoted, replace(spec, working_capital_certification=certification)
 
 
 class InvestedCapitalPair(BaseModel):
@@ -956,6 +979,12 @@ class AccountingSnapshot:
     valuation_shares: float | None
     valuation_share_basis: str
     source_lineage: tuple[str, ...]
+    working_capital_certification: OWCCertification | None = None
+
+    @property
+    def working_capital_version(self) -> str:
+        certification = self.working_capital_certification
+        return "legacy" if certification is None else certification.policy.version
 
     def __post_init__(self) -> None:
         """Defend the canonical cash-use contract at the accounting boundary."""
@@ -1368,6 +1397,20 @@ def normalize_accounting_snapshot(
                 build_bottom_up_invested_capital(closing_end, closing_components),
             ),
         )
+    certification = spec.working_capital_certification
+    if certification is not None:
+        balances = (
+            spec.operating_nwc_opening_assets,
+            spec.operating_nwc_opening_liabilities,
+            spec.operating_nwc_closing_assets,
+            spec.operating_nwc_closing_liabilities,
+        )
+        if any(
+            len(ids) != 1 or facts[ids[0]] != certified
+            for ids, certified in zip(balances, certification.facts, strict=True)
+        ):
+            raise AccountingError("working capital inputs differ from the certified balances")
+
     cash, cash_end, cash_unit = _instant_sum(facts, spec.cash, "cash")
     securities, securities_end, securities_unit = _instant_sum(
         facts, spec.marketable_securities, "marketable securities"
@@ -1436,4 +1479,5 @@ def normalize_accounting_snapshot(
         valuation_shares=shares,
         valuation_share_basis=spec.valuation_share_basis,
         source_lineage=lineage,
+        working_capital_certification=certification,
     )

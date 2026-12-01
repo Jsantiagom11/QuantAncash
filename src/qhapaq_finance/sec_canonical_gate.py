@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from .accounting import (
     AccountingError,
@@ -20,6 +21,9 @@ from .accounting import (
 )
 from .financial_canonicalization import RawFact, SemanticEvidence, compatible_reported_amount
 from .financial_promotion import MetricPromotionPolicy, accounting_evidence_policies
+
+if TYPE_CHECKING:
+    from .operating_working_capital import OWCPolicy
 
 
 class SecCanonicalGateState(str, Enum):
@@ -64,9 +68,14 @@ def evaluate_sec_canonical_gate(
     raw_facts: tuple[RawFact, ...],
     *,
     semantic_extensions: Mapping[tuple[str, str], SemanticEvidence] | None = None,
+    working_capital_policy: OWCPolicy | None = None,
 ) -> SecCanonicalGateResult:
     """Evaluate SEC accounting evidence without valuation, market data, or HTTP."""
 
+    if working_capital_policy is not None:
+        raw_facts = tuple(
+            fact for fact in raw_facts if fact.filing_date <= working_capital_policy.cutoff
+        )
     reconciled_facts = reconcile_source_observations(
         raw_facts,
         semantic_extensions=semantic_extensions,
@@ -81,6 +90,8 @@ def evaluate_sec_canonical_gate(
         promoted, spec = promote_sec_accounting_evidence(
             reconciled_facts,
             semantic_extensions=semantic_extensions,
+            working_capital_policy=working_capital_policy,
+            _working_capital_source_facts=raw_facts if working_capital_policy is not None else None,
         )
         snapshot = normalize_accounting_snapshot(promoted, spec=spec, tax_rate=None)
     except AccountingEvidenceGap as exc:

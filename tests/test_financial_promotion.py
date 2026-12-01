@@ -1631,6 +1631,7 @@ def test_gate_aapl_debt_reconciles_at_both_ends_with_original_precision(gate_rem
     result = evaluate_sec_canonical_gate(gate_remediation_facts)
     assert result.snapshot is not None, result
     assert result.snapshot.debt == 84_344_000_000
+    assert result.snapshot.working_capital_version == "legacy"
 
 
 def test_gate_preserves_precise_components_when_coarser_aggregate_is_also_promotable(

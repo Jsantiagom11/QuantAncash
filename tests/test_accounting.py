@@ -399,6 +399,7 @@ def test_local_aapl_precision_requires_both_eligible_ends(
         facts, spec = accounting.promote_local_sec_accounting_evidence(corpus, identity)
         snapshot = accounting.normalize_accounting_snapshot(facts, spec=spec, tax_rate=None)
         assert snapshot.debt == 84_344_000_000
+        assert snapshot.working_capital_version == "legacy"
         assert {"f-198", "f-202"} <= set(facts["total_debt"].source_fact_ids)
         assert {"f-199", "f-203"} <= set(facts["total_debt_opening"].source_fact_ids)
 
